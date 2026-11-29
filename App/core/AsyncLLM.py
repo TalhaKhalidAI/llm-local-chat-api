@@ -1528,6 +1528,7 @@ class AsyncLLM:
         if not self.current_model:
             raise RuntimeError("No model loaded. Call _load_model() before start().")
         
+        self._unload_allowed.set()
         self._running_event.set()
         self._worker_task = asyncio.create_task(self._worker())
         self._worker_task.add_done_callback(self._worker_done_callback)
@@ -1542,10 +1543,12 @@ class AsyncLLM:
         # 1. Stop accepting new requests
         self._running_event.clear()
         
-        # 2. Wait for active requests to finish
-        async with self._model_lock:
-            while self._active_requests > 0:
-                await asyncio.sleep(0.1)
+        # 2. Wait for active requests to finish (release _model_lock while sleeping so _release_model never deadlocks)
+        while True:
+            async with self._model_lock:
+                if self._active_requests <= 0:
+                    break
+            await asyncio.sleep(0.1)
         
         # 3. Cancel streams
         for flag in self._stream_cancel_flags.values():
@@ -1817,19 +1820,26 @@ class AsyncLLM:
     async def unload_model(self, model_name: str = None):
         async with self._model_lock:
             self._unload_allowed.clear()
-            while self._active_requests > 0:
+        try:
+            # Wait for in-flight requests without holding _model_lock so _release_model() can decrement
+            while True:
+                async with self._model_lock:
+                    if self._active_requests <= 0:
+                        break
                 await asyncio.sleep(0.1)
-        
-        async with self.lock:
-            if model_name is None:
-                for name in list(self.current_model.keys()):
-                    await self._unload_single_model_async(name)
-                self.current_model.clear()
-                logger.info("Unloaded all models")
-                return True
-            if model_name not in self.current_model:
-                raise ValueError(f"Model '{model_name}' not loaded")
-            return await self._unload_single_model_async(model_name)
+
+            async with self.lock:
+                if model_name is None:
+                    for name in list(self.current_model.keys()):
+                        await self._unload_single_model_async(name)
+                    self.current_model.clear()
+                    logger.info("Unloaded all models")
+                    return True
+                if model_name not in self.current_model:
+                    raise ValueError(f"Model '{model_name}' not loaded")
+                return await self._unload_single_model_async(model_name)
+        finally:
+            self._unload_allowed.set()
 
     async def _unload_single_model_async(self, model_name: str) -> bool:
         try:
