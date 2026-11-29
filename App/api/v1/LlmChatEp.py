@@ -6,7 +6,14 @@ from App.core.orchestrator import (
     detect_upload_kind,
     strip_ungrounded_citations,
 )
-from App.api.dependencies.auth import decode_jwt
+from App.api.dependencies.auth import decode_jwt, get_admin_user, get_current_active_user
+from App.api.dependencies.permissions import (
+    has_effective_permission,
+    is_real_admin,
+    require_permission,
+)
+from App.models.Permissions import Permission
+from App.services.chat_persistence_service import ChatPersistenceService
 from App.core.exceptions import (
     FileTooLargeError,
     ImageTooLargeError,
@@ -15,11 +22,16 @@ from App.core.exceptions import (
     InvalidImageError,
     MissingRequestFieldError,
     ModelNotLoadedError,
+    PermissionDeniedError,
     VisionModelLoadError,
     VisionModelNotFoundError,
     VisionModelNotLoadedError,
 )
-from fastapi import APIRouter, Request, Depends, Query, File, Form, UploadFile
+from fastapi import APIRouter, Request, Depends, Query, Path as FastAPIPath, File, Form, UploadFile
+from sqlalchemy.ext.asyncio import AsyncSession
+from App.api.dependencies.sqlite_connector import get_db
+from App.repository.chatRepository import ChatRepository
+from App.repository.userRepository import UserRepository
 from App.models.L import ChatChoice, ChatMessage, ChatRequest, ChatResponse
 from App.core.settings import settings
 from fastapi.responses import StreamingResponse
@@ -695,6 +707,25 @@ async def _execute_hybrid_react_loop(
     }
 
 
+def _extract_latest_user_text(messages: list[ChatMessage]) -> str:
+    """Extract the latest user message text (handles plain string and multimodal content arrays)."""
+    for m in reversed(messages or []):
+        if getattr(m, "role", None) == "user":
+            content = getattr(m, "content", "")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            if isinstance(content, list):
+                parts = [
+                    str(p.get("text", "")).strip()
+                    for p in content
+                    if isinstance(p, dict) and p.get("type") == "text" and p.get("text")
+                ]
+                joined = " ".join(p for p in parts if p)
+                if joined:
+                    return joined
+    return ""
+
+
 @llmRouter.post("/chat/completions")
 async def completion(
     req: Request,
@@ -711,6 +742,20 @@ async def completion(
         default=None,
         description="Optional Form override: Max ReAct agent hops (1..6) when agentic_mode=True",
     ),
+    project_id: str | None = Form(
+        default=None,
+        description="Optional Project UUID (auto-uses/creates Default Project on 1st message)",
+    ),
+    conversation_id: str | None = Form(
+        default=None,
+        description="Optional existing Conversation UUID to continue",
+    ),
+    parent_message_id: str | None = Form(
+        default=None,
+        description="Optional parent Message UUID for branching",
+    ),
+    current_user: dict = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
     service: LlmService = Depends(get_repo),
 ):
     uploaded_bytes: bytes | None = None
@@ -728,6 +773,12 @@ async def completion(
             request.agentic_mode = agentic_mode
         if max_agent_steps is not None:
             request.max_agent_steps = max(1, min(int(max_agent_steps), 6))
+        if project_id is not None:
+            request.project_id = project_id
+        if conversation_id is not None:
+            request.conversation_id = conversation_id
+        if parent_message_id is not None:
+            request.parent_message_id = parent_message_id
         if image is not None and image.filename:
             uploaded_bytes = await image.read()
             uploaded_filename = image.filename
@@ -739,14 +790,29 @@ async def completion(
 
     active_model = await _require_loaded_model(service, request.model)
     request.model = active_model
-    tenant_user_id, tenant_session_id = _resolve_tenant(
-        req,
-        explicit_user_id=getattr(request, "user_id", None),
-        explicit_session_id=getattr(request, "session_id", None),
+
+    # Auto-create/continue Project -> Conversation -> User Message (authenticated user only)
+    persistence = ChatPersistenceService(db)
+    latest_user_text = _extract_latest_user_text(request.messages)
+    turn_ctx = await persistence.prepare_turn(
+        current_user=current_user,
+        model_name=active_model,
+        user_text=latest_user_text or (uploaded_filename or "New Chat"),
+        project_id=getattr(request, "project_id", None),
+        conversation_id=getattr(request, "conversation_id", None),
+        session_id=getattr(request, "session_id", None) or req.headers.get("x-session-id"),
+        parent_message_id=getattr(request, "parent_message_id", None),
     )
+    tenant_user_id = turn_ctx.tenant_user_id
+    tenant_session_id = turn_ctx.conversation_id
+    if turn_ctx.project_custom_instructions:
+        request.messages = [
+            ChatMessage(role="system", content=turn_ctx.project_custom_instructions),
+            *request.messages,
+        ]
     logger.info(
-        f"Chat request - Model: {request.model}, User: {tenant_user_id}, Session: {tenant_session_id}, "
-        f"Messages: {len(request.messages)}, Upload: {uploaded_filename} ({uploaded_kind})"
+        f"Chat request - Model: {request.model}, User: {tenant_user_id}, Project: {turn_ctx.project_id}, "
+        f"Conversation: {tenant_session_id}, Messages: {len(request.messages)}, Upload: {uploaded_filename} ({uploaded_kind})"
     )
 
     # Check if request includes image and ensure vision model is loaded (or remote url available)
@@ -876,6 +942,7 @@ async def completion(
 
     use_stream = request.stream if request.stream is not None else settings.STREAM_RESPONSE
     if use_stream:
+        stream_agent_trace: list[dict[str, Any]] | None = None
         if is_agentic and active_tools:
             loop_pre = await _execute_hybrid_react_loop(
                 service=service,
@@ -892,9 +959,11 @@ async def completion(
                 client_tools=request.tools,
                 prepare_for_final_stream=True,
             )
+            stream_agent_trace = loop_pre.get("agent_trace")
             if loop_pre["stream_messages"] is not None:
                 prompt = await service.format_messages_native(loop_pre["stream_messages"])
         response_id = f"chatcmpl-{uuid4().hex[:8]}"
+        req_id = getattr(req.state, "request_id", None) or response_id
         stream_task_id = f"strm-{uuid4().hex[:10]}"
         created = int(time.time())
         include_usage = bool(request.stream_options and request.stream_options.get("include_usage"))
@@ -908,6 +977,9 @@ async def completion(
                     "model": request.model,
                     "user_id": tenant_user_id,
                     "session_id": tenant_session_id,
+                    "project_id": turn_ctx.project_id,
+                    "conversation_id": turn_ctx.conversation_id,
+                    "user_message_id": turn_ctx.user_message_id,
                     "choices": [{
                         "index": 0,
                         "delta": delta,
@@ -920,6 +992,7 @@ async def completion(
 
             collected: list[str] = []
             completed_normally = False
+            stream_usage: dict[str, Any] | None = None
             yield chunk({"role": "assistant"})
             try:
                 async with _orchestrator.vram_gate:
@@ -931,16 +1004,31 @@ async def completion(
                         collected.append(token)
                         yield chunk({"content": token})
                 completed_normally = True
+                stream_usage = service.pop_last_usage(stream_task_id)
                 yield chunk({}, finish_reason="stop")
                 if include_usage:
-                    yield chunk({}, finish_reason=None, usage=service.pop_last_usage(stream_task_id))
-                else:
-                    service.pop_last_usage(stream_task_id)
+                    yield chunk({}, finish_reason=None, usage=stream_usage)
                 yield "data: [DONE]\n\n"
             finally:
                 if not completed_normally:
                     await service.cancel_request(stream_task_id)
-                    service.pop_last_usage(stream_task_id)
+                    stream_usage = service.pop_last_usage(stream_task_id)
+                final_answer = "".join(collected)
+                if final_answer:
+                    final_answer = strip_ungrounded_citations(
+                        final_answer, orch_ctx.citations if orch_ctx else None
+                    )
+                await persistence.finalize_turn(
+                    turn_ctx=turn_ctx,
+                    content=final_answer,
+                    model_used=request.model,
+                    request_id=req_id,
+                    finish_reason="stop" if completed_normally else None,
+                    status="completed" if completed_normally else "cancelled",
+                    usage=stream_usage,
+                    agent_trace=stream_agent_trace,
+                    citations=orch_ctx.citations if orch_ctx else None,
+                )
 
             if orch_ctx is not None:
                 await _orchestrator.memory.record_chat_turn(
@@ -958,6 +1046,9 @@ async def completion(
             headers={
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
+                "X-Project-ID": turn_ctx.project_id,
+                "X-Conversation-ID": turn_ctx.conversation_id,
+                "X-User-Message-ID": turn_ctx.user_message_id,
             },
         )
 
@@ -1010,15 +1101,34 @@ async def completion(
             session_id=tenant_session_id,
         )
 
+    response_id = f"chatcmpl-{uuid4().hex[:8]}"
+    req_id = getattr(req.state, "request_id", None) or response_id
+    assistant_msg_id = await persistence.finalize_turn(
+        turn_ctx=turn_ctx,
+        content=content,
+        model_used=request.model,
+        request_id=req_id,
+        finish_reason=finish_reason,
+        status="completed",
+        usage=exact_usage,
+        agent_trace=agent_trace,
+        citations=orch_ctx.citations if orch_ctx else None,
+        tool_calls_out=tool_calls,
+    )
+
     logger.info(f"✅ LLM response received (agentic={is_agentic}, steps={len(agent_trace or [])}): {(content or '')[:100]}...")
 
     return ChatResponse(
-        id=f"chatcmpl-{uuid4().hex[:8]}",
+        id=response_id,
         object="chat.completion",
         created=int(time.time()),
         model=request.model,
         user_id=tenant_user_id,
         session_id=tenant_session_id,
+        project_id=turn_ctx.project_id,
+        conversation_id=turn_ctx.conversation_id,
+        user_message_id=turn_ctx.user_message_id,
+        assistant_message_id=assistant_msg_id,
         choices=[
             ChatChoice(
                 index=0,
@@ -1152,7 +1262,11 @@ async def completion(
 # ============================================
 
 @llmRouter.post("/load_model")
-async def load_model(model_name: str, service: LlmService = Depends(get_repo)):
+async def load_model(
+    model_name: str,
+    current_user: dict = Depends(require_permission([Permission.ADMIN_MODELS_LOAD])),
+    service: LlmService = Depends(get_repo),
+):
     """
     Load a specific model into the repository.
     If the model is already loaded, just return a message saying so.
@@ -1193,7 +1307,10 @@ async def load_model(model_name: str, service: LlmService = Depends(get_repo)):
 # ============================================
 
 @llmRouter.post("/unload_model")
-async def unload_model(service: LlmService = Depends(get_repo)):
+async def unload_model(
+    current_user: dict = Depends(require_permission([Permission.ADMIN_MODELS_UNLOAD])),
+    service: LlmService = Depends(get_repo),
+):
     """
     Unload the currently loaded model.
     If no model is loaded, just return a message saying so.
@@ -1247,7 +1364,10 @@ async def health_check(service: LlmService = Depends(get_repo)):
 # ============================================
 
 @llmRouter.get("/models")
-async def get_dir_models(service: LlmService = Depends(get_repo)):
+async def get_dir_models(
+    current_user: dict = Depends(require_permission([Permission.ADMIN_MODELS_VIEW])),
+    service: LlmService = Depends(get_repo),
+):
     """Get list of available models from the directory."""
     models = await service.get_models_cdir()
     return {
@@ -1270,7 +1390,10 @@ async def get_dir_models(service: LlmService = Depends(get_repo)):
 # ============================================
 
 @llmRouter.get("/active_model")
-async def get_active_model(service: LlmService = Depends(get_repo)):
+async def get_active_model(
+    current_user: dict = Depends(get_current_active_user),
+    service: LlmService = Depends(get_repo),
+):
     """View the currently active/loaded model and runtime hardware configuration."""
     is_ready = await service.is_ready()
     loaded_models = await service.get_loaded_models_list()
@@ -1294,24 +1417,98 @@ async def get_active_model(service: LlmService = Depends(get_repo)):
 # VECTOR DB HISTORY & SEARCH ENDPOINTS
 # ============================================
 
+async def _resolve_history_view_target_uid(
+    current_user: dict,
+    requested_user_id: str | None,
+    db: AsyncSession,
+) -> str | None:
+    """
+    Enforce RBAC for viewing/searching ChromaDB vector history:
+      - Sole Admin: can view ANY user's history (or omit `user_id` to view all users).
+      - Normal User: can ONLY view their own history (`current_user["id"]`).
+      - Promoted User (`admin.users.promote` + `admin.history.view`):
+        can view their own history OR any specific user explicitly assigned in their
+        `referred_account_ids` — NEVER the Sole Admin and NEVER unassigned users.
+    """
+    clean_req = (requested_user_id or "").strip()
+    if clean_req in ("", "string", "null", "None"):
+        clean_req = ""
+
+    caller_uid = str(current_user["id"])
+
+    # 1. Sole Admin sees anyone (or all users when omitted)
+    if is_real_admin(current_user):
+        return clean_req or None
+
+    # 2. Omitted or own user_id -> always allowed for authenticated user
+    if not clean_req or clean_req == caller_uid:
+        return caller_uid
+
+    # 3. Requesting another user's history -> requires admin.users.promote + admin.history.view
+    if not has_effective_permission(
+        current_user, Permission.ADMIN_HISTORY_VIEW, bypass_admin=False
+    ):
+        raise PermissionDeniedError(
+            "You can only view your own vector history. Viewing another user's history "
+            "requires 'admin.users.promote' and 'admin.history.view' with assigned user IDs."
+        )
+
+    # 4. Target must be a valid integer ID explicitly assigned in referred_account_ids
+    if not clean_req.isdigit():
+        raise PermissionDeniedError(
+            "You can only view vector history for numeric user IDs explicitly assigned to you."
+        )
+
+    target_uid_int = int(clean_req)
+    assigned_ids = {int(x) for x in (current_user.get("referred_account_ids") or [])}
+    if target_uid_int not in assigned_ids:
+        raise PermissionDeniedError(
+            f"User ID {target_uid_int} is not assigned to you for history viewing."
+        )
+
+    # 5. Sole Admin history is NEVER accessible to promoted non-admin users
+    target_user = await UserRepository(db).get_by_id_include_deleted(target_uid_int)
+    if target_user and (target_user.is_admin or target_user.user_role == "admin"):
+        raise PermissionDeniedError(
+            "Only the sole admin can view the sole admin's vector history."
+        )
+
+    return str(target_uid_int)
+
+
+def _clean_optional_query_param(val: str | None) -> str | None:
+    cleaned = (val or "").strip()
+    if cleaned in ("", "string", "null", "None"):
+        return None
+    return cleaned
+
+
 @llmRouter.get("/history")
 async def view_vector_history(
     req: Request,
     collection: str = Query(default="chat_history", description="chat_history | web_cache | image_index | docs_rag"),
-    user_id: str | None = Query(default=None, description="Filter by user_id (defaults to current user)"),
+    user_id: str | None = Query(
+        default=None,
+        description="Optional user_id filter (Admin: any/all users; Normal user: own only; Promoted + admin.history.view: own or assigned referred_account_ids, never admin)",
+    ),
     session_id: str | None = Query(default=None, description="Optional session_id filter"),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    current_user: dict = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
     orch: ChatOrchestrator = Depends(get_orchestrator),
 ):
-    """View stored records from the local ChromaDB vector store isolated by user_id/session_id."""
-    uid, _ = _resolve_tenant(req, explicit_user_id=user_id, explicit_session_id=session_id)
+    """View stored records from the local ChromaDB vector store with strict RBAC isolation."""
+    if collection == "web_cache" and not is_real_admin(current_user):
+        raise PermissionDeniedError("Only the sole admin can view the shared web_cache collection.")
+    effective_uid = await _resolve_history_view_target_uid(current_user, user_id, db)
+    clean_sid = _clean_optional_query_param(session_id)
     return await orch.memory.list_entries(
         collection_name=collection,
         limit=limit,
         offset=offset,
-        user_id=uid if user_id is not None or req.headers.get("authorization") or req.headers.get("x-user-id") else user_id,
-        session_id=session_id,
+        user_id=effective_uid,
+        session_id=clean_sid,
     )
 
 
@@ -1320,21 +1517,217 @@ async def search_vector_history(
     req: Request,
     q: str = Query(..., min_length=1, description="Semantic search query"),
     collection: str = Query(default="chat_history", description="chat_history | web_cache | image_index | docs_rag"),
-    user_id: str | None = Query(default=None, description="Tenant user_id filter"),
+    user_id: str | None = Query(
+        default=None,
+        description="Optional user_id filter (Admin: any/all users; Normal user: own only; Promoted + admin.history.view: own or assigned referred_account_ids, never admin)",
+    ),
     session_id: str | None = Query(default=None, description="Optional session_id filter"),
     n_results: int = Query(default=5, ge=1, le=20),
+    current_user: dict = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
     orch: ChatOrchestrator = Depends(get_orchestrator),
 ):
-    """Semantic search across ChromaDB history strictly isolated by user_id and optional session_id."""
+    """Semantic search across ChromaDB history with strict RBAC isolation."""
     if collection not in orch.memory.VALID_COLLECTIONS:
         raise InvalidCollectionError(
             f"Invalid collection '{collection}'. Choose from {orch.memory.VALID_COLLECTIONS}"
         )
-    uid, _ = _resolve_tenant(req, explicit_user_id=user_id, explicit_session_id=session_id)
-    effective_uid = uid if (user_id is not None or req.headers.get("authorization") or req.headers.get("x-user-id")) else None
-    where = None if collection == "web_cache" else orch.memory.build_tenant_where(user_id=effective_uid, session_id=session_id)
+    if collection == "web_cache" and not is_real_admin(current_user):
+        raise PermissionDeniedError("Only the sole admin can search the shared web_cache collection.")
+    effective_uid = await _resolve_history_view_target_uid(current_user, user_id, db)
+    clean_sid = _clean_optional_query_param(session_id)
+    where = None if collection == "web_cache" else orch.memory.build_tenant_where(user_id=effective_uid, session_id=clean_sid)
     hits = await orch.memory.query(collection_name=collection, query=q, n_results=n_results, where=where)
-    return {"query": q, "collection": collection, "user_id": effective_uid, "session_id": session_id, "count": len(hits), "results": hits}
+    if collection != "web_cache" and effective_uid is not None:
+        hits = [
+            h for h in hits
+            if isinstance(h, dict)
+            and str((h.get("metadata") or {}).get("user_id", "")) == str(effective_uid)
+        ]
+    return {"query": q, "collection": collection, "user_id": effective_uid, "session_id": clean_sid, "count": len(hits), "results": hits}
+
+
+def _resolve_strict_user_id(req: Request, explicit_user_id: str | None = None) -> str:
+    """
+    Resolve a non-empty tenant `user_id` for destructive delete endpoints.
+    Priority: verified JWT (Bearer or CSO cookie) > explicit `user_id` > `X-User-ID`.
+    Never falls back to a random UUID.
+    """
+    jwt_token: str | None = None
+    auth_hdr = req.headers.get("authorization", "")
+    if auth_hdr.lower().startswith("bearer "):
+        jwt_token = auth_hdr.split(" ", 1)[1].strip()
+    elif req.cookies.get("CSO"):
+        jwt_token = req.cookies.get("CSO", "").strip()
+
+    if jwt_token:
+        payload = decode_jwt(jwt_token)
+        if isinstance(payload, dict):
+            jwt_uid = payload.get("id") or payload.get("user_id") or payload.get("sub")
+            if jwt_uid is not None and str(jwt_uid).strip():
+                return str(jwt_uid).strip()
+
+    for candidate in (explicit_user_id, req.headers.get("x-user-id")):
+        if candidate and candidate.strip() not in ("", "string", "null", "None"):
+            return candidate.strip()
+
+    raise MissingRequestFieldError(
+        "user_id is required (authenticate via Bearer/CSO JWT, pass `user_id` query param, or send `X-User-ID` header)."
+    )
+
+
+@llmRouter.delete("/history/{session_id}")
+async def delete_conversation_history(
+    req: Request,
+    session_id: str = FastAPIPath(..., min_length=1, description="Conversation / session_id to delete"),
+    user_id: str | None = Query(
+        default=None,
+        description="Optional target user_id (Admin only; normal users can only delete their own)",
+    ),
+    collection: str | None = Query(
+        default=None,
+        description="Optional single collection (`chat_history | docs_rag | image_index`). Omit to wipe all 3.",
+    ),
+    include_sql: bool = Query(
+        default=True,
+        description="Also delete matching SQL conversation record (if user_id is numeric SQL user ID)",
+    ),
+    hard_delete: bool = Query(
+        default=False,
+        description="If true, permanently hard-delete SQL row; otherwise soft-delete (restorable)",
+    ),
+    current_user: dict = Depends(get_current_active_user),
+    orch: ChatOrchestrator = Depends(get_orchestrator),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Delete a single conversation's vectors (ChromaDB), in-RAM docs, and optional SQL record:
+      - Normal user: can ONLY delete their own conversation history.
+      - Sole Admin: can delete ANY user's conversation history (by `user_id`, or auto-resolved from `session_id`).
+    """
+    sid = session_id.strip()
+    clean_uid = _clean_optional_query_param(user_id)
+    clean_col = _clean_optional_query_param(collection)
+    caller_uid = str(current_user["id"])
+    chat_repo = ChatRepository(db)
+
+    if is_real_admin(current_user):
+        if clean_uid:
+            uid = clean_uid
+        else:
+            existing_conv = await chat_repo.conversations.get_by_id(
+                sid, user_id=None, include_deleted=True
+            )
+            uid = str(existing_conv.user_id) if existing_conv else caller_uid
+    else:
+        if clean_uid and clean_uid != caller_uid:
+            raise PermissionDeniedError(
+                "Normal users can only delete their own conversation history."
+            )
+        existing_conv = await chat_repo.conversations.get_by_id(
+            sid, user_id=None, include_deleted=True
+        )
+        if existing_conv and str(existing_conv.user_id) != caller_uid:
+            raise PermissionDeniedError(
+                "You cannot delete another user's conversation history."
+            )
+        uid = caller_uid
+
+    cols = [clean_col] if clean_col else None
+    chroma_res = await orch.memory.delete_session(
+        user_id=uid,
+        session_id=sid,
+        collections=cols,
+    )
+
+    sql_deleted = False
+    if include_sql and uid.isdigit():
+        sql_deleted = await chat_repo.conversations.delete_conversation(
+            conversation_id=sid,
+            user_id=int(uid),
+            soft_delete=not hard_delete,
+        )
+
+    nothing_to_delete = (
+        chroma_res["total_vectors_deleted"] == 0
+        and chroma_res["ram_docs_cleared"] == 0
+        and not sql_deleted
+    )
+    return {
+        "status": "already_deleted" if nothing_to_delete else "deleted",
+        "delete_mode": "hard" if hard_delete else "soft",
+        "message": (
+            f"Conversation '{sid}' is already deleted or does not exist."
+            if nothing_to_delete
+            else f"Conversation '{sid}' deleted successfully."
+        ),
+        **chroma_res,
+        "already_deleted": nothing_to_delete,
+        "sql_conversation_deleted": sql_deleted,
+    }
+
+
+@llmRouter.delete("/history")
+async def delete_all_conversation_history(
+    req: Request,
+    user_id: str | None = Query(
+        default=None,
+        description="Target user_id to wipe all history for (Sole Admin only; defaults to admin's own ID if omitted)",
+    ),
+    collection: str | None = Query(
+        default=None,
+        description="Optional single collection (`chat_history | docs_rag | image_index`). Omit to wipe all 3.",
+    ),
+    include_sql: bool = Query(
+        default=True,
+        description="Also delete all matching SQL conversations for this user (if user_id is numeric SQL user ID)",
+    ),
+    hard_delete: bool = Query(
+        default=False,
+        description="If true, permanently hard-delete SQL rows; otherwise soft-delete (restorable)",
+    ),
+    current_user: dict = Depends(get_admin_user),
+    orch: ChatOrchestrator = Depends(get_orchestrator),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Delete ALL conversations' vectors (ChromaDB), in-RAM docs, and optional SQL records for a user.
+    Restricted strictly to the Sole Admin (`403` for all normal & promoted users).
+    """
+    clean_uid = _clean_optional_query_param(user_id)
+    clean_col = _clean_optional_query_param(collection)
+    uid = clean_uid or str(current_user["id"])
+    cols = [clean_col] if clean_col else None
+    chroma_res = await orch.memory.delete_all_user_sessions(
+        user_id=uid,
+        collections=cols,
+    )
+
+    sql_deleted_count = 0
+    if include_sql and uid.isdigit():
+        sql_deleted_count = await ChatRepository(db).conversations.delete_all_conversations(
+            user_id=int(uid),
+            archived_only=False,
+            soft_delete=not hard_delete,
+        )
+
+    nothing_to_delete = (
+        chroma_res["total_vectors_deleted"] == 0
+        and chroma_res["ram_docs_cleared"] == 0
+        and sql_deleted_count == 0
+    )
+    return {
+        "status": "already_deleted" if nothing_to_delete else "deleted",
+        "delete_mode": "hard" if hard_delete else "soft",
+        "message": (
+            "All conversations for this user are already deleted (nothing to delete)."
+            if nothing_to_delete
+            else "All conversations deleted successfully."
+        ),
+        **chroma_res,
+        "already_deleted": nothing_to_delete,
+        "sql_conversations_deleted": sql_deleted_count,
+    }
 
 
 # ============================================
@@ -1370,6 +1763,7 @@ async def load_vision_model_endpoint(
     model_name: str | None = Form(default=None, description="Optional vision GGUF model filename"),
     mmproj_name: str | None = Form(default=None, description="Optional vision mmproj projector filename"),
     gpu_layers: int | None = Form(default=None, description="GPU layers (0=CPU resident, -1=GPU)"),
+    current_user: dict = Depends(require_permission([Permission.ADMIN_MODELS_LOAD])),
     orch: ChatOrchestrator = Depends(get_orchestrator),
 ):
     """Load a Vision GGUF model into memory and keep it resident for rapid subsequent OCR/vision inference."""
@@ -1383,6 +1777,7 @@ async def load_vision_model_endpoint(
 
 @llmRouter.post("/vision/unload_model")
 async def unload_vision_model_endpoint(
+    current_user: dict = Depends(require_permission([Permission.ADMIN_MODELS_UNLOAD])),
     orch: ChatOrchestrator = Depends(get_orchestrator),
 ):
     """Unload resident Vision model and free system memory."""
@@ -1392,6 +1787,7 @@ async def unload_vision_model_endpoint(
 
 @llmRouter.get("/vision/models")
 async def list_vision_models_endpoint(
+    current_user: dict = Depends(require_permission([Permission.ADMIN_MODELS_VIEW])),
     orch: ChatOrchestrator = Depends(get_orchestrator),
 ):
     """List available vision GGUF models and mmproj projectors strictly from VISION_MODEL_PATH."""
@@ -1400,6 +1796,7 @@ async def list_vision_models_endpoint(
 
 @llmRouter.get("/vision/active_model")
 async def get_active_vision_model_endpoint(
+    current_user: dict = Depends(get_current_active_user),
     orch: ChatOrchestrator = Depends(get_orchestrator),
 ):
     """Get the currently loaded resident vision model and status."""
@@ -1465,8 +1862,18 @@ async def chat_with_uploaded_image(
         default=None,
         description="Optional file or image processed strictly in RAM (auto-detects Image, PDF, DOCX, XLSX, CSV, ZIP, TXT, Code)",
     ),
-    user_id: str | None = Form(default=None),
-    session_id: str | None = Form(default=None),
+    project_id: str | None = Form(
+        default=None,
+        description="Optional Project UUID (leave empty on 1st message to auto-use/create Default Project)",
+    ),
+    conversation_id: str | None = Form(
+        default=None,
+        description="Optional Conversation UUID (leave empty on 1st message to auto-create; pass returned conversation_id to continue same chat)",
+    ),
+    parent_message_id: str | None = Form(
+        default=None,
+        description="Optional parent Message UUID for branching (auto-chains latest message when omitted)",
+    ),
     agentic_mode: bool = Form(
         default=False,
         description="False = Fast 1-pass pre-fetch mode; True = Multi-step ReAct Agentic mode where LLM chooses & chains DB/Web/Weather tools",
@@ -1476,12 +1883,26 @@ async def chat_with_uploaded_image(
     use_rag: bool | None = Form(default=None),
     temperature: float | None = Form(default=None),
     max_tokens: int | None = Form(default=None),
+    current_user: dict = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
     service: LlmService = Depends(get_repo),
     orch: ChatOrchestrator = Depends(get_orchestrator),
 ):
-    """Chat with optional uploaded file/image + chained JSON list of system prompts + main user prompt (strictly isolated by user_id & session_id)."""
+    """Chat with optional uploaded file/image + chained JSON list of system prompts + main user prompt (authenticated + auto-persisted)."""
     active_model = await _require_loaded_model(service, model)
-    uid, sid = _resolve_tenant(req, explicit_user_id=user_id, explicit_session_id=session_id)
+
+    persistence = ChatPersistenceService(db)
+    turn_ctx = await persistence.prepare_turn(
+        current_user=current_user,
+        model_name=active_model,
+        user_text=prompt,
+        project_id=project_id,
+        conversation_id=conversation_id,
+        session_id=req.headers.get("x-session-id"),
+        parent_message_id=parent_message_id,
+    )
+    uid = turn_ctx.tenant_user_id
+    sid = turn_ctx.conversation_id
 
     uploaded_bytes: bytes | None = None
     uploaded_filename: str | None = None
@@ -1497,6 +1918,8 @@ async def chat_with_uploaded_image(
             _require_loaded_vision_model(orch)
 
     sys_chain = _parse_system_prompts_chain(system_prompts)
+    if turn_ctx.project_custom_instructions:
+        sys_chain.insert(0, {"content": turn_ctx.project_custom_instructions})
     messages_chain: list[dict[str, str]] = []
     if sys_chain:
         # Combine chained system prompts in order into the system role (and keep individual entries if supported)
@@ -1518,6 +1941,7 @@ async def chat_with_uploaded_image(
     gen_kwargs = {k: v for k, v in {"temperature": temperature, "max_tokens": max_tokens}.items() if v is not None}
 
     agent_trace: list[dict[str, Any]] | None = None
+    upload_usage: dict[str, Any] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     if agentic_mode:
         has_up_docs = (use_rag is not False) and (
             orch_ctx.document_report is not None
@@ -1554,6 +1978,7 @@ async def chat_with_uploaded_image(
         extracted_calls = loop_res["tool_calls"]
         finish_reason = loop_res["finish_reason"]
         agent_trace = loop_res["agent_trace"]
+        upload_usage = loop_res.get("usage") or upload_usage
         orch_ctx.metrics_ms["agent_loop_ms"] = round((time.perf_counter() - t_ag0) * 1000, 2)
     else:
         formatted_prompt = await service.format_messages_native(orch_ctx.enriched_messages)
@@ -1575,20 +2000,39 @@ async def chat_with_uploaded_image(
             user_id=uid,
             session_id=sid,
         )
+    response_id = f"chatcmpl-{uuid4().hex[:8]}"
+    req_id = getattr(req.state, "request_id", None) or response_id
+    assistant_msg_id = await persistence.finalize_turn(
+        turn_ctx=turn_ctx,
+        content=content,
+        model_used=active_model,
+        request_id=req_id,
+        finish_reason=finish_reason,
+        status="completed",
+        usage=upload_usage,
+        agent_trace=agent_trace,
+        citations=orch_ctx.citations,
+        tool_calls_out=extracted_calls,
+    )
     msg_out: dict[str, Any] = {"role": "assistant", "content": None if extracted_calls else content}
     if extracted_calls:
         msg_out["tool_calls"] = extracted_calls
     return {
-        "id": f"chatcmpl-{uuid4().hex[:8]}",
+        "id": response_id,
         "object": "chat.completion",
         "created": int(time.time()),
         "model": active_model,
         "user_id": uid,
         "session_id": sid,
+        "project_id": turn_ctx.project_id,
+        "conversation_id": turn_ctx.conversation_id,
+        "user_message_id": turn_ctx.user_message_id,
+        "assistant_message_id": assistant_msg_id,
         "system_prompts_count": len(sys_chain),
         "agentic_mode": agentic_mode,
         "agent_trace": agent_trace,
         "choices": [{"index": 0, "message": msg_out, "finish_reason": finish_reason}],
+        "usage": upload_usage,
         "vision_report": orch_ctx.vision_report.model_dump() if orch_ctx.vision_report else None,
         "document_report": (
             orch_ctx.document_report.model_dump(exclude={"full_text", "pages"})
@@ -1613,8 +2057,18 @@ async def chat_with_uploaded_code(
         default=None,
         description="Upload ANY code file in ANY programming language (processed 100% in RAM via AST splitting & token-saving skeleton compression)",
     ),
-    user_id: str | None = Form(default=None),
-    session_id: str | None = Form(default=None),
+    project_id: str | None = Form(
+        default=None,
+        description="Optional Project UUID (leave empty on 1st message to auto-use/create Default Project)",
+    ),
+    conversation_id: str | None = Form(
+        default=None,
+        description="Optional Conversation UUID (leave empty on 1st message to auto-create; pass returned conversation_id to continue same chat)",
+    ),
+    parent_message_id: str | None = Form(
+        default=None,
+        description="Optional parent Message UUID for branching (auto-chains latest message when omitted)",
+    ),
     agentic_mode: bool = Form(
         default=False,
         description="False = Fast AST analysis; True = Multi-step ReAct Agentic mode with AST/RAG/Web tools",
@@ -1624,11 +2078,13 @@ async def chat_with_uploaded_code(
     use_rag: bool | None = Form(default=True),
     temperature: float | None = Form(default=0.2),
     max_tokens: int | None = Form(default=1024),
+    current_user: dict = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
     service: LlmService = Depends(get_repo),
     orch: ChatOrchestrator = Depends(get_orchestrator),
 ):
     """
-    Dedicated Coding & AST Analysis Endpoint:
+    Dedicated Coding & AST Analysis Endpoint (authenticated + auto-persisted):
     - Accepts code files in ANY language in the world (Python, JS/TS, C/C++, Rust, Go, Java, C#, PHP, Ruby, Solidity, SQL, Bash, etc.).
     - Splits code into AST nodes in RAM and indexes every function/class/symbol into ChromaDB (`docs_rag`) isolated by `(user_id, session_id)`.
     - Automatically compresses large code files into an AST Skeleton + top relevant AST symbols when code length exceeds the context window budget.
@@ -1636,7 +2092,19 @@ async def chat_with_uploaded_code(
     from App.core.orchestrator import UniversalCodeASTProcessor, ParsedPage, ParsedDocumentReport
 
     active_model = await _require_loaded_model(service, model)
-    uid, sid = _resolve_tenant(req, explicit_user_id=user_id, explicit_session_id=session_id)
+
+    persistence = ChatPersistenceService(db)
+    turn_ctx = await persistence.prepare_turn(
+        current_user=current_user,
+        model_name=active_model,
+        user_text=prompt,
+        project_id=project_id,
+        conversation_id=conversation_id,
+        session_id=req.headers.get("x-session-id"),
+        parent_message_id=parent_message_id,
+    )
+    uid = turn_ctx.tenant_user_id
+    sid = turn_ctx.conversation_id
 
     t0 = time.perf_counter()
     ast_report: dict | None = None
@@ -1714,6 +2182,8 @@ async def chat_with_uploaded_code(
         await orch.memory.index_parsed_document(doc_rep)
 
     sys_chain = _parse_system_prompts_chain(system_prompts)
+    if turn_ctx.project_custom_instructions:
+        sys_chain.insert(0, {"content": turn_ctx.project_custom_instructions})
     if is_image_code:
         sys_chain.insert(0, {
             "content": (
@@ -1806,14 +2276,33 @@ async def chat_with_uploaded_code(
         session_id=sid,
     )
 
+    response_id = f"chatcmpl-{uuid4().hex[:8]}"
+    req_id = getattr(req.state, "request_id", None) or response_id
+    assistant_msg_id = await persistence.finalize_turn(
+        turn_ctx=turn_ctx,
+        content=content,
+        model_used=active_model,
+        request_id=req_id,
+        finish_reason=meta.get("finish_reason", "stop"),
+        status="completed",
+        usage=exact_usage,
+        agent_trace=code_agent_trace,
+        citations=orch_ctx.citations,
+        tool_calls_out=code_tool_calls,
+    )
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     return {
-        "id": f"chatcmpl-{uuid4().hex[:8]}",
+        "id": response_id,
         "object": "chat.completion",
         "created": int(time.time()),
         "model": active_model,
         "user_id": uid,
         "session_id": sid,
+        "project_id": turn_ctx.project_id,
+        "conversation_id": turn_ctx.conversation_id,
+        "user_message_id": turn_ctx.user_message_id,
+        "assistant_message_id": assistant_msg_id,
         "system_prompts_count": len(sys_chain),
         "agentic_mode": agentic_mode,
         "agent_trace": code_agent_trace,

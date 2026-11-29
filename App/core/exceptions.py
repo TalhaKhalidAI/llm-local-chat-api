@@ -89,6 +89,51 @@ class InvalidCollectionError(AppError):
     error_code = "INVALID_COLLECTION"
 
 
+class ProjectNotFoundError(AppError):
+    status_code = status.HTTP_404_NOT_FOUND
+    error_code = "PROJECT_NOT_FOUND"
+
+
+class DuplicateProjectNameError(AppError):
+    status_code = status.HTTP_409_CONFLICT
+    error_code = "DUPLICATE_PROJECT_NAME"
+
+
+class InvalidProjectIdError(AppError):
+    status_code = status.HTTP_400_BAD_REQUEST
+    error_code = "INVALID_PROJECT_ID"
+
+
+class InvalidResourceIdError(AppError):
+    status_code = status.HTTP_400_BAD_REQUEST
+    error_code = "INVALID_RESOURCE_ID"
+
+
+class ConversationNotFoundError(AppError):
+    status_code = status.HTTP_404_NOT_FOUND
+    error_code = "CONVERSATION_NOT_FOUND"
+
+
+class MessageNotFoundError(AppError):
+    status_code = status.HTTP_404_NOT_FOUND
+    error_code = "MESSAGE_NOT_FOUND"
+
+
+class ToolCallNotFoundError(AppError):
+    status_code = status.HTTP_404_NOT_FOUND
+    error_code = "TOOL_CALL_NOT_FOUND"
+
+
+class CitationNotFoundError(AppError):
+    status_code = status.HTTP_404_NOT_FOUND
+    error_code = "CITATION_NOT_FOUND"
+
+
+class UsageLedgerNotFoundError(AppError):
+    status_code = status.HTTP_404_NOT_FOUND
+    error_code = "USAGE_LEDGER_NOT_FOUND"
+
+
 class MissingRequestFieldError(AppError):
     status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
     error_code = "MISSING_REQUEST_FIELD"

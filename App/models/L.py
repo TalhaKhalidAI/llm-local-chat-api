@@ -38,8 +38,18 @@ class ChatRequest(BaseModel):
     use_web: Optional[bool] = None
     use_rag: Optional[bool] = None
     image_base64: Optional[str] = None
-    user_id: Optional[str] = Field(default=None, description="Tenant user_id for strict ChromaDB & RAM isolation")
-    session_id: Optional[str] = Field(default=None, description="Per-user chat session_id for conversation/document scoping")
+    project_id: Optional[str] = Field(
+        default=None,
+        description="Optional Project UUID (leave empty on 1st message to auto-use/create Default Project)",
+    )
+    conversation_id: Optional[str] = Field(
+        default=None,
+        description="Optional Conversation UUID (leave empty on 1st message to auto-create; pass returned conversation_id to continue same chat)",
+    )
+    parent_message_id: Optional[str] = Field(
+        default=None,
+        description="Optional parent Message UUID for branching (auto-chains latest message when omitted)",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -48,14 +58,14 @@ class ChatRequest(BaseModel):
             data = json.loads(data)
         if isinstance(data, dict):
             # Clean Swagger UI auto-generated dummy placeholders if left untouched
-            if data.get("image_base64") == "string":
-                data["image_base64"] = None
-            if data.get("user_id") == "string":
-                data["user_id"] = None
-            if data.get("session_id") == "string":
-                data["session_id"] = None
-            if data.get("tool_choice") == "string":
-                data["tool_choice"] = None
+            for str_field in ("image_base64", "project_id", "conversation_id", "parent_message_id", "tool_choice"):
+                if data.get(str_field) == "string":
+                    data[str_field] = None
+            # Backwards-compat: map legacy session_id to conversation_id if provided, and never accept spoofed user_id
+            legacy_sid = data.pop("session_id", None)
+            if legacy_sid and legacy_sid != "string" and not data.get("conversation_id"):
+                data["conversation_id"] = legacy_sid
+            data.pop("user_id", None)
             if data.get("stop") == ["string"]:
                 data["stop"] = None
             if data.get("response_format") == {"additionalProp1": {}}:
@@ -70,8 +80,8 @@ class ChatRequest(BaseModel):
         json_schema_extra={
             "example": {
                 "model": "glm-4-9b-chat-IQ4_XS.gguf",
-                "user_id": None,
-                "session_id": None,
+                "project_id": None,
+                "conversation_id": None,
                 "messages": [
                     {"role": "system", "content": "You are a helpful AI assistant."},
                     {"role": "user", "content": "What is the latest news about Nvidia CEO Jensen Huang?"},
@@ -103,6 +113,10 @@ class ChatResponse(BaseModel):
     model: str
     user_id: Optional[str] = None
     session_id: Optional[str] = None
+    project_id: Optional[str] = None
+    conversation_id: Optional[str] = None
+    user_message_id: Optional[str] = None
+    assistant_message_id: Optional[str] = None
     choices: List[ChatChoice]
     usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     agentic_mode: bool = False

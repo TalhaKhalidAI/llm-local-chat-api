@@ -630,6 +630,7 @@ class ChromaMemory:
     """
 
     VALID_COLLECTIONS = ("web_cache", "image_index", "docs_rag", "chat_history")
+    TENANT_COLLECTIONS = ("chat_history", "docs_rag", "image_index")
 
     def __init__(self):
         self.embedder = LocalEmbedder(settings.ORCH_EMBEDDING_MODEL)
@@ -835,6 +836,117 @@ class ChromaMemory:
             raise InvalidCollectionError(f"Invalid collection '{collection_name}'. Choose from {self.VALID_COLLECTIONS}")
         where = None if collection_name == "web_cache" else self.build_tenant_where(user_id=user_id, session_id=session_id)
         return await asyncio.to_thread(self._list_sync, collection_name, limit, offset, where)
+
+    def _delete_sync(self, collection_name: str, where: Dict[str, Any]) -> int:
+        if not where:
+            return 0
+        self._ensure_client()
+        with self._client_lock:
+            col = self._collections[collection_name]
+            if col.count() == 0:
+                return 0
+            res = col.get(where=where, include=[])
+            ids = res.get("ids") or []
+            if not ids:
+                return 0
+            col.delete(ids=ids)
+            return len(ids)
+
+    def _purge_ram_docs(self, user_id: str, session_id: Optional[str] = None) -> int:
+        uid = str(user_id)
+        sid = str(session_id) if session_id is not None else None
+        removed = 0
+        with self._client_lock:
+            to_remove = [
+                doc_id
+                for doc_id, doc in self._active_docs.items()
+                if str(doc.user_id) == uid and (sid is None or str(doc.session_id) == sid)
+            ]
+            for doc_id in to_remove:
+                self._active_docs.pop(doc_id, None)
+                self._active_raw_bytes.pop(doc_id, None)
+                if self._latest_doc_id == doc_id:
+                    self._latest_doc_id = None
+                removed += 1
+
+            tenant_keys_to_remove = [
+                key
+                for key, val in self._tenant_latest_doc_id.items()
+                if str(key[0]) == uid and (sid is None or str(key[1]) == sid or val in to_remove)
+            ]
+            for key in tenant_keys_to_remove:
+                self._tenant_latest_doc_id.pop(key, None)
+        return removed
+
+    def _resolve_target_collections(self, collections: Optional[List[str]] = None) -> List[str]:
+        if not collections:
+            return list(self.TENANT_COLLECTIONS)
+        targets: List[str] = []
+        for col_name in collections:
+            if col_name not in self.TENANT_COLLECTIONS:
+                raise InvalidCollectionError(
+                    f"Invalid tenant collection '{col_name}'. Choose from {self.TENANT_COLLECTIONS}"
+                )
+            if col_name not in targets:
+                targets.append(col_name)
+        return targets
+
+    async def delete_session(
+        self,
+        user_id: str,
+        session_id: str,
+        collections: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Delete all vector records and in-RAM docs for one `(user_id, session_id)` conversation."""
+        uid = str(user_id or "").strip()
+        sid = str(session_id or "").strip()
+        if not uid or not sid:
+            raise ValueError("Both user_id and session_id are required to delete a conversation.")
+
+        targets = self._resolve_target_collections(collections)
+        where = self.build_tenant_where(user_id=uid, session_id=sid)
+        deleted_by_collection: Dict[str, int] = {}
+        for col_name in targets:
+            deleted_by_collection[col_name] = await asyncio.to_thread(
+                self._delete_sync, col_name, where
+            )
+        ram_cleared = self._purge_ram_docs(user_id=uid, session_id=sid)
+        total_deleted = sum(deleted_by_collection.values())
+        return {
+            "user_id": uid,
+            "session_id": sid,
+            "deleted_by_collection": deleted_by_collection,
+            "total_vectors_deleted": total_deleted,
+            "ram_docs_cleared": ram_cleared,
+            "already_deleted": (total_deleted == 0 and ram_cleared == 0),
+        }
+
+    async def delete_all_user_sessions(
+        self,
+        user_id: str,
+        collections: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Delete all vector records and in-RAM docs across all conversations of `user_id`."""
+        uid = str(user_id or "").strip()
+        if not uid:
+            raise ValueError("user_id is required to delete all conversations.")
+
+        targets = self._resolve_target_collections(collections)
+        where = self.build_tenant_where(user_id=uid)
+        deleted_by_collection: Dict[str, int] = {}
+        for col_name in targets:
+            deleted_by_collection[col_name] = await asyncio.to_thread(
+                self._delete_sync, col_name, where
+            )
+        ram_cleared = self._purge_ram_docs(user_id=uid, session_id=None)
+        total_deleted = sum(deleted_by_collection.values())
+        return {
+            "user_id": uid,
+            "deleted_by_collection": deleted_by_collection,
+            "total_vectors_deleted": total_deleted,
+            "ram_docs_cleared": ram_cleared,
+            "already_deleted": (total_deleted == 0 and ram_cleared == 0),
+        }
 
     async def query_fresh_web_cache(self, query: str, n_results: int = 4) -> List[Dict[str, Any]]:
         cutoff = int(time.time()) - (settings.ORCH_WEB_CACHE_TTL_HOURS * 3600)

@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 import asyncio
 import os
-from fastapi import FastAPI, HTTPException, status, Request, applications
+from fastapi import Depends, FastAPI, HTTPException, status, Request, applications
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -41,12 +41,14 @@ async def create_default_admin():
     """Create default admin user on startup if not exists asynchronously"""
     from App.api.dependencies.sqlite_connector import AsyncSessionLocal
     from App.api.databases.Users import init_db
+    from App.api.databases.Chat import init_chat_db
     from App.repository.userRepository import UserRepository
     from App.api.dependencies.auth import get_password_hash
     
     # Ensure tables are created asynchronously
     try:
         await init_db()
+        await init_chat_db()
     except Exception as e:
         logger.error(f"Database schema initialization error: {e}")
 
@@ -57,24 +59,36 @@ async def create_default_admin():
             admin_email = os.getenv("ADMIN_EMAIL", "admin@example.com")
             admin_password = os.getenv("ADMIN_PASSWORD", "Admin@123")
             
-            # Check if admin exists
-            existing_admin = await repo.get_by_username(admin_username)
-            if not existing_admin:
-                admin_data = {
-                    "username": admin_username,
-                    "email": admin_email,
-                    "full_name": "System Administrator",
-                    "password_hash": get_password_hash(admin_password),
-                    "user_role": "admin",
-                    "is_active": True,
-                    "disabled": False,
-                    "is_admin": True
-                }
-                await repo.create_user(admin_data)
-                await session.commit()
-                logger.info(f"Default admin user created: {admin_username}")
+            # Single-Admin Invariant: check if ANY admin already exists (even if email/username was updated)
+            existing_admin = await repo.get_any_admin(include_deleted=True)
+            if existing_admin:
+                logger.info(
+                    f"Sole admin account already exists (ID={existing_admin.id}, username={existing_admin.username}) — skipping default admin creation."
+                )
             else:
-                logger.info(f"Admin user already exists: {admin_username}")
+                existing_conflict = (
+                    await repo.get_by_username(admin_username)
+                    or await repo.get_by_email(admin_email)
+                )
+                if existing_conflict:
+                    logger.warning(
+                        f"Cannot seed default admin: username/email already taken by user ID={existing_conflict.id}."
+                    )
+                else:
+                    admin_data = {
+                        "username": admin_username,
+                        "email": admin_email,
+                        "full_name": "System Administrator",
+                        "password_hash": get_password_hash(admin_password),
+                        "user_role": "admin",
+                        "is_active": True,
+                        "disabled": False,
+                        "is_admin": True,
+                        "permissions": {},
+                    }
+                    await repo.create_user(admin_data)
+                    await session.commit()
+                    logger.info(f"Default sole admin user created: {admin_username}")
         except Exception as e:
             await session.rollback()
             logger.error(f"Error creating default admin: {e}")
@@ -342,9 +356,17 @@ async def health_check():
     return {"status": "healthy", "version": "0.0.1", "auto_kill_enabled": getattr(app.state, "auto_kill_enabled", False)}
 
 
+from App.api.dependencies.permissions import require_permission
+from App.models.Permissions import Permission
+
+
 @app.post("/reset-kill-switch", status_code=status.HTTP_200_OK, tags=["System"])
-async def reset_kill_switch():
-    """Reset the automatic safety kill switch without restarting the server."""
+async def reset_kill_switch(
+    current_user: dict = Depends(
+        require_permission([Permission.ADMIN_SYSTEM_KILL_SWITCH])
+    ),
+):
+    """Reset the automatic safety kill switch (sole admin or promoted user with `admin.system.kill_switch`)."""
     app.state.auto_kill_enabled = False
     return {"status": "ok", "auto_kill_enabled": False, "message": "Kill switch reset; service is active."}
 

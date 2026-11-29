@@ -26,17 +26,18 @@ engine = create_async_engine(
     echo=False,
 )
 
-# Apply PRAGMA key on connection if password is configured
-if db_password:
-    @event.listens_for(engine.sync_engine, "connect")
-    def set_sqlite_key(dbapi_connection, connection_record):
-        cursor = dbapi_connection.cursor()
-        try:
+# Apply PRAGMA key (if configured) and enforce SQLite foreign key cascades on connect
+@event.listens_for(engine.sync_engine, "connect")
+def set_sqlite_pragmas(dbapi_connection, connection_record):
+    cursor = dbapi_connection.cursor()
+    try:
+        if db_password:
             cursor.execute(f"PRAGMA key = '{db_password}';")
-        except Exception:
-            pass
-        finally:
-            cursor.close()
+        cursor.execute("PRAGMA foreign_keys = ON;")
+    except Exception:
+        pass
+    finally:
+        cursor.close()
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,

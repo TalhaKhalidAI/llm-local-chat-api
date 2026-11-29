@@ -14,6 +14,7 @@ from App.api.dependencies.sqlite_connector import get_db
 from App.repository.userRepository import UserRepository
 from App.core.LoggingInit import get_core_logger
 from App.store import token_store
+from App.models.Permissions import split_permissions_blob
 
 logger = get_core_logger(__name__)
 
@@ -211,6 +212,7 @@ async def get_current_user(
     if user.disabled or not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled")
 
+    clean_perms, referred_ids = split_permissions_blob(user.permissions)
     return {
         "id": user.id,
         "email": user.email,
@@ -219,8 +221,9 @@ async def get_current_user(
         "role": user.user_role,
         "is_active": user.is_active,
         "disabled": user.disabled,
-        "is_admin": user.is_admin or user.user_role == "admin",
-        "permissions": user.permissions or {},
+        "is_admin": bool(user.is_admin or user.user_role == "admin"),
+        "permissions": clean_perms,
+        "referred_account_ids": referred_ids,
         "mfa_enabled": bool(getattr(user, "mfa_enabled", False)),
         "token_jti": payload.get("jti"),
         "is_slt": payload.get("types") == "slts",

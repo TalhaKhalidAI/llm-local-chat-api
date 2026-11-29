@@ -25,6 +25,8 @@ from App.api.dependencies.auth import (
     decode_jwt,
     decode_jwt_ignore_expiry,
 )
+from App.api.dependencies.permissions import has_effective_permission, is_real_admin
+from App.models.Permissions import Permission
 from App.models.userModels import (
     SignupRequest,
     LoginRequest,
@@ -278,11 +280,24 @@ class UserService:
         if not user:
             raise UserNotFoundError("User not found")
 
+        target_is_admin = bool(user.is_admin or user.user_role == "admin")
+        caller_is_admin = is_real_admin(acting_user)
+
+        if target_is_admin and not caller_is_admin:
+            raise PermissionDeniedError("Only the sole admin can update the admin account")
+
         update_dict: Dict[str, Any] = {}
         if user_update.user_role is not None:
-            if acting_user.get("role") != "admin":
-                raise PermissionDeniedError("Only admins can update user role")
-            update_dict["user_role"] = user_update.user_role.value
+            requested_role = user_update.user_role.value
+            if requested_role == "admin" and not target_is_admin:
+                raise PermissionDeniedError(
+                    "Only one admin account is allowed. Cannot promote another user to admin."
+                )
+            if target_is_admin and requested_role != "admin":
+                raise PermissionDeniedError("Cannot demote the sole admin account.")
+            if not caller_is_admin:
+                raise PermissionDeniedError("Only the sole admin can update user role")
+            update_dict["user_role"] = requested_role
 
         if user_update.email is not None:
             existing_email = await self.repo.get_by_email(user_update.email)
@@ -309,8 +324,13 @@ class UserService:
         if not existing_user:
             raise UserNotFoundError("User not found")
 
-        is_admin = acting_user.get("role") == "admin"
-        effective_soft_delete = not (hard_delete and is_admin)
+        if existing_user.is_admin or existing_user.user_role == "admin":
+            raise PermissionDeniedError("Cannot delete the sole admin account.")
+
+        can_hard_delete = is_real_admin(acting_user) or has_effective_permission(
+            acting_user, Permission.ADMIN_USERS_DELETE, bypass_admin=False
+        )
+        effective_soft_delete = not (hard_delete and can_hard_delete)
         success = await self.repo.delete_user(target_user_id, soft_delete=effective_soft_delete)
         logger.warning(f"User deleted: ID {target_user_id} by {acting_user.get('id')} (hard_delete={not effective_soft_delete})")
         return success
@@ -322,7 +342,14 @@ class UserService:
         logger.info(f"User restored: ID {user_id}")
         return UserData.model_validate(user)
 
-    async def deactivate_user(self, user_id: int) -> bool:
+    async def deactivate_user(
+        self, user_id: int, acting_user: Optional[dict] = None
+    ) -> bool:
+        target = await self.repo.get_by_id(user_id)
+        if not target:
+            raise UserNotFoundError("User not found")
+        if target.is_admin or target.user_role == "admin":
+            raise PermissionDeniedError("Cannot deactivate the sole admin account.")
         success = await self.repo.deactivate_user(user_id)
         if not success:
             raise UserNotFoundError("User not found")
@@ -352,10 +379,21 @@ class UserService:
         logger.info(f"Password changed for user ID: {user_id}")
         return True
 
-    async def reset_password(self, target_user_id: int, new_password_data: ResetPasswordRequest) -> bool:
+    async def reset_password(
+        self,
+        target_user_id: int,
+        new_password_data: ResetPasswordRequest,
+        acting_user: Optional[dict] = None,
+    ) -> bool:
         user = await self.repo.get_by_id(target_user_id)
         if not user:
             raise UserNotFoundError("User not found")
+        if (
+            acting_user is not None
+            and (user.is_admin or user.user_role == "admin")
+            and not is_real_admin(acting_user)
+        ):
+            raise PermissionDeniedError("Only the sole admin can reset the admin password.")
         new_hash = get_password_hash(new_password_data.new_password)
         await self.repo.reset_password(target_user_id, new_hash)
         logger.info(f"Password reset for user ID: {target_user_id}")

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Body, Depends, Response, status, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Response, status, Query
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
@@ -7,11 +7,16 @@ from App.core.settings import settings
 from App.api.dependencies.sqlite_connector import get_db
 from App.api.dependencies.auth import (
     get_current_user,
-    get_admin_user,
     bearer_scheme,
     cookie_scheme,
     refresh_cookie_scheme,
 )
+from App.api.dependencies.permissions import (
+    can_manage_referred_account,
+    has_effective_permission,
+    require_permission,
+)
+from App.models.Permissions import Permission
 from App.services.user_service import UserService
 from App.models.userModels import (
     LoginRequest,
@@ -160,20 +165,20 @@ async def get_current_user_profile(
 async def get_users(
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=1000),
-    current_user: dict = Depends(get_admin_user),
+    current_user: dict = Depends(require_permission([Permission.ADMIN_USERS_VIEW])),
     db: AsyncSession = Depends(get_db),
 ):
-    """Get all active users (admin only)."""
+    """Get all active users (sole admin or promoted user with `admin.users.view`)."""
     service = UserService(db)
     return await service.list_users(skip=skip, limit=limit)
 
 
 @router.get("/deleted/list", response_model=UserListResponse)
 async def get_deleted_users(
-    current_user: dict = Depends(get_admin_user),
+    current_user: dict = Depends(require_permission([Permission.ADMIN_USERS_VIEW])),
     db: AsyncSession = Depends(get_db),
 ):
-    """Get all soft-deleted users (admin only)."""
+    """Get all soft-deleted users (sole admin or promoted user with `admin.users.view`)."""
     service = UserService(db)
     return await service.list_deleted_users()
 
@@ -184,10 +189,18 @@ async def get_user_by_id(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Get user by ID - normal users get own profile, admins can access any profile."""
+    """Get user by ID (self, referred account, sole admin, or promoted user with `admin.users.view`)."""
+    if user_id != current_user["id"]:
+        allowed = has_effective_permission(
+            current_user, Permission.ADMIN_USERS_VIEW
+        ) or can_manage_referred_account(current_user, user_id)
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Missing required permissions: admin.users.promote, admin.users.view",
+            )
     service = UserService(db)
-    target_id = current_user["id"] if current_user.get("role") != "admin" else user_id
-    return await service.get_user_profile(target_id)
+    return await service.get_user_profile(user_id)
 
 
 @router.put("/{user_id}", response_model=UserData)
@@ -197,33 +210,48 @@ async def update_user(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Update user profile."""
+    """Update user profile (self, sole admin, or promoted user with `admin.users.update`)."""
+    if user_id != current_user["id"] and not has_effective_permission(
+        current_user, Permission.ADMIN_USERS_UPDATE
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing required permissions: admin.users.promote, admin.users.update",
+        )
     service = UserService(db)
-    target_id = current_user["id"] if current_user.get("role") != "admin" else user_id
-    return await service.update_user_profile(target_id, user_update, current_user)
+    return await service.update_user_profile(user_id, user_update, current_user)
 
 
 @router.delete("/{user_id}", response_model=MessageResponse)
 async def delete_user(
     user_id: int,
-    hard_delete: bool = Query(False, description="Hard delete if true (admin only)"),
+    hard_delete: bool = Query(
+        False,
+        description="Hard delete if true (sole admin or promoted user with `admin.users.delete`)",
+    ),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Delete user - soft delete by default, hard delete if admin specifies."""
+    """Delete user (self soft-delete, or sole admin / promoted user with `admin.users.delete`)."""
+    if user_id != current_user["id"] and not has_effective_permission(
+        current_user, Permission.ADMIN_USERS_DELETE
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing required permissions: admin.users.promote, admin.users.delete",
+        )
     service = UserService(db)
-    target_id = current_user["id"] if current_user.get("role") != "admin" else user_id
-    success = await service.remove_user(target_id, current_user, hard_delete=hard_delete)
+    success = await service.remove_user(user_id, current_user, hard_delete=hard_delete)
     return MessageResponse(message="User deleted successfully" if success else "User not found")
 
 
 @router.post("/{user_id}/restore", response_model=UserData)
 async def restore_user(
     user_id: int,
-    current_user: dict = Depends(get_admin_user),
+    current_user: dict = Depends(require_permission([Permission.ADMIN_USERS_RESTORE])),
     db: AsyncSession = Depends(get_db),
 ):
-    """Restore a soft-deleted user (admin only)."""
+    """Restore a soft-deleted user (sole admin or promoted user with `admin.users.restore`)."""
     service = UserService(db)
     return await service.restore_user(user_id)
 
@@ -231,22 +259,22 @@ async def restore_user(
 @router.post("/{user_id}/deactivate", response_model=MessageResponse)
 async def deactivate_user(
     user_id: int,
-    current_user: dict = Depends(get_admin_user),
+    current_user: dict = Depends(require_permission([Permission.ADMIN_USERS_DISABLE])),
     db: AsyncSession = Depends(get_db),
 ):
-    """Deactivate a user account (admin only)."""
+    """Deactivate a user account (sole admin or promoted user with `admin.users.disable`)."""
     service = UserService(db)
-    await service.deactivate_user(user_id)
+    await service.deactivate_user(user_id, acting_user=current_user)
     return MessageResponse(message="User deactivated successfully")
 
 
 @router.post("/{user_id}/activate", response_model=MessageResponse)
 async def activate_user(
     user_id: int,
-    current_user: dict = Depends(get_admin_user),
+    current_user: dict = Depends(require_permission([Permission.ADMIN_USERS_ENABLE])),
     db: AsyncSession = Depends(get_db),
 ):
-    """Activate a user account (admin only)."""
+    """Activate a user account (sole admin or promoted user with `admin.users.enable`)."""
     service = UserService(db)
     await service.activate_user(user_id)
     return MessageResponse(message="User activated successfully")
@@ -268,10 +296,12 @@ async def change_password(
 async def reset_password(
     user_id: int,
     password_data: ResetPasswordRequest,
-    current_user: dict = Depends(get_admin_user),
+    current_user: dict = Depends(
+        require_permission([Permission.ADMIN_ANY_PASSWORD_UPDATE])
+    ),
     db: AsyncSession = Depends(get_db),
 ):
-    """Reset a user's password (admin only)."""
+    """Reset a user's password (sole admin or promoted user with `admin.anyuser.password.update`)."""
     service = UserService(db)
-    await service.reset_password(user_id, password_data)
+    await service.reset_password(user_id, password_data, acting_user=current_user)
     return MessageResponse(message="Password reset successfully")

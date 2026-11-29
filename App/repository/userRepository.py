@@ -2,8 +2,9 @@
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_, func, update, delete
+from sqlalchemy import select, and_, or_, func, update, delete
 from App.api.databases.Users import User
+from App.core.exceptions import PermissionDeniedError
 
 
 class UserRepository:
@@ -52,8 +53,25 @@ class UserRepository:
         result = await self.db.execute(stmt)
         return result.scalar() or 0
 
+    async def get_any_admin(self, include_deleted: bool = True) -> Optional[User]:
+        """Return the sole admin account if one exists (including soft-deleted by default)."""
+        admin_cond = or_(User.is_admin == True, User.user_role == "admin")
+        if include_deleted:
+            stmt = select(User).where(admin_cond).order_by(User.id.asc())
+        else:
+            stmt = select(User).where(and_(admin_cond, User.is_deleted == False)).order_by(User.id.asc())
+        result = await self.db.execute(stmt)
+        return result.scalars().first()
+
     async def create_user(self, user_data: Dict[str, Any]) -> User:
-        """Create and persist a new user"""
+        """Create and persist a new user (enforces single-admin invariant)."""
+        wants_admin = bool(user_data.get("is_admin")) or user_data.get("user_role") == "admin"
+        if wants_admin:
+            existing_admin = await self.get_any_admin(include_deleted=True)
+            if existing_admin is not None:
+                raise PermissionDeniedError(
+                    "Only one admin account is allowed in the system. Creating a second admin is forbidden."
+                )
         db_user = User(**user_data)
         self.db.add(db_user)
         await self.db.flush()
@@ -61,9 +79,16 @@ class UserRepository:
         return db_user
 
     async def update_user(self, user_id: int, update_data: Dict[str, Any]) -> Optional[User]:
-        """Update user columns"""
+        """Update user columns (enforces single-admin invariant)."""
         db_user = await self.get_by_id(user_id)
         if db_user:
+            wants_admin = bool(update_data.get("is_admin")) or update_data.get("user_role") == "admin"
+            if wants_admin and not (db_user.is_admin or db_user.user_role == "admin"):
+                existing_admin = await self.get_any_admin(include_deleted=True)
+                if existing_admin is not None and existing_admin.id != db_user.id:
+                    raise PermissionDeniedError(
+                        "Only one admin account is allowed. Promoting another user to admin is forbidden."
+                    )
             for key, value in update_data.items():
                 if hasattr(db_user, key) and key not in ['id', 'password_hash']:
                     setattr(db_user, key, value)
@@ -149,8 +174,8 @@ class UserRepository:
         result = await self.db.execute(stmt)
         return list(result.scalars().all())
 
-    async def update_permissions(self, user_id: int, permissions: Dict[str, bool]) -> Optional[User]:
-        """Persist updated permissions dict for user"""
+    async def update_permissions(self, user_id: int, permissions: Dict[str, Any]) -> Optional[User]:
+        """Persist updated permissions JSON blob for user."""
         db_user = await self.get_by_id(user_id)
         if not db_user:
             return None
