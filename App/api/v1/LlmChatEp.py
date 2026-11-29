@@ -252,10 +252,18 @@ def _parse_system_prompts_chain(system_prompts_raw: str | None) -> list[dict[str
     raw = system_prompts_raw.strip()
     parsed: Any = None
     try:
-        parsed = json.loads(raw)
+        # strict=False cleanly accepts literal newlines inside JSON string values (common with pasted .md prompts)
+        parsed = json.loads(raw, strict=False)
     except Exception:
-        # Plain text fallback if user typed a raw string instead of JSON list
-        return [{"role": "system", "content": raw}]
+        # If user pasted raw markdown inside a broken `[{"content": "..."}]` wrapper, strip the broken JSON shell cleanly
+        import re as _re
+        m_wrap = _re.match(
+            r'^\s*\[\s*\{\s*"(?:content|system|prompt|text)"\s*:\s*"(.*)"\s*\}\s*\]\s*$',
+            raw,
+            _re.DOTALL,
+        )
+        cleaned_raw = m_wrap.group(1).strip() if m_wrap else raw
+        return [{"role": "system", "content": cleaned_raw}] if cleaned_raw else []
 
     if isinstance(parsed, dict):
         parsed = [parsed]

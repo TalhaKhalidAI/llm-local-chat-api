@@ -1126,8 +1126,8 @@ class AsyncLLM:
                     vocab = llama_cpp.llama_model_get_vocab(model.model)
                     bos_id = llama_cpp.llama_vocab_bos(vocab)
                     eos_id = llama_cpp.llama_vocab_eos(vocab)
-                    bos_tok = model.detokenize([bos_id]).decode("utf-8", errors="ignore") if bos_id >= 0 else ""
-                    eos_tok = model.detokenize([eos_id]).decode("utf-8", errors="ignore") if eos_id >= 0 else ""
+                    bos_tok = model.detokenize([bos_id], special=True).decode("utf-8", errors="ignore") if bos_id >= 0 else ""
+                    eos_tok = model.detokenize([eos_id], special=True).decode("utf-8", errors="ignore") if eos_id >= 0 else ""
 
                     env = jinja2.Environment(trim_blocks=False, lstrip_blocks=False)
                     env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(ValueError(msg))
@@ -1142,7 +1142,8 @@ class AsyncLLM:
                         render_kwargs["tools"] = tools
                     rendered = tpl.render(**render_kwargs)
                     last_user = next((m.get("content", "") for m in reversed(messages) if m.get("role") == "user"), "")
-                    if last_user and last_user[:40] not in rendered:
+                    last_user_clean = last_user.strip() if isinstance(last_user, str) else ""
+                    if last_user_clean and last_user_clean[:40] not in rendered:
                         raise ValueError("Template omitted user content")
                     return rendered
                 except Exception as exc:
@@ -1356,21 +1357,42 @@ class AsyncLLM:
                         else:
                             await self._acquire_slot_model(slot_id)
 
-                        prompt_tokens = await asyncio.to_thread(
-                            model.tokenize, task["prompt"].encode("utf-8"), True, True
-                        )
+                        def _tokenize_safe(prompt_str: str) -> List[int]:
+                            vocab = llama_cpp.llama_model_get_vocab(model.model)
+                            bos_id = llama_cpp.llama_vocab_bos(vocab)
+                            bos_tok = (
+                                model.detokenize([bos_id], special=True).decode("utf-8", errors="ignore")
+                                if bos_id >= 0
+                                else ""
+                            )
+                            has_leading_bos = bool(bos_tok and prompt_str.startswith(bos_tok))
+                            toks = model.tokenize(
+                                prompt_str.encode("utf-8"),
+                                add_bos=not has_leading_bos,
+                                special=True,
+                            )
+                            # Deduplicate accidental double-BOS at position 0 for any GGUF family
+                            while len(toks) >= 2 and bos_id >= 0 and toks[0] == bos_id and toks[1] == bos_id:
+                                toks = toks[1:]
+                            return toks
+
+                        prompt_tokens = await asyncio.to_thread(_tokenize_safe, task["prompt"])
                         max_tokens_val = int(task.get("max_tokens") or self.n_predict)
                         per_seq_ctx = max(256, self.n_ctx // max(1, self.continuous_batch_slots))
                         # Reserve enough room for generation (at least min(max_tokens_val, 512) tokens)
                         reserve_gen = min(max_tokens_val, max(256, per_seq_ctx // 3))
                         max_prompt = max(128, per_seq_ctx - reserve_gen)
                         if len(prompt_tokens) > max_prompt:
-                            # Keep system/header prefix + tail (user question & latest context)
-                            head_keep = min(256, max_prompt // 4)
+                            # Preserve full system/markdown header (up to half budget) + latest user turn & generation tail
+                            head_keep = min(1536, max_prompt // 2)
                             tail_keep = max_prompt - head_keep
                             prompt_tokens = prompt_tokens[:head_keep] + prompt_tokens[-tail_keep:]
                         active_model_name = list(self.current_model.keys())[0] if self.current_model else None
                         stops_val = self.get_stops_for_model(active_model_name, task.get("stop"))
+                        if task["prompt"].endswith("\n[ASSISTANT] "):
+                            for fb_stop in ("\n[USER]", "[USER]"):
+                                if fb_stop not in stops_val:
+                                    stops_val.append(fb_stop)
 
                         active_seqs[slot_id] = {
                             "task": task,
