@@ -18,7 +18,12 @@ A production-grade FastAPI local LLM serving platform featuring **True Iteration
 - **Hardcoded Model Stop Tokens Matrix & Special Control Token Handling**: Defines per-model native stop tokens across all 11 supported local models (`GLM-4`, `DeepSeek-V2-Lite`, `DeepSeek-Coder-7B`, `Meta-Llama-3.1-8B`, `Qwen2.5-Coder-7B`, `Qwen2-VL-2B`, `Gemma-2-9B`, `SmolVLM-500M`, `OpenHermes-2.5`). Uses `detokenize([tok], special=True)` during continuous batching so special control tokens (such as `<|user|>`, `<|observation|>`, `<|im_end|>`) are cleanly detected without hanging.
 - **Explicit Model Lifecycle (No Unwanted Auto-Loading)**: Chat and Vision endpoints strictly require a model to be loaded via `POST /app/v1/load_model` first, returning a structured `MODEL_NOT_LOADED` (`400`) error if no model is active.
 
-### 2. Multimodal AI Orchestrator (`App/core/orchestrator.py`)
+### 2. Multimodal AI Orchestrator & ReAct Agent (`App/core/orchestrator.py` & `App/api/v1/LlmChatEp.py`)
+- **Hybrid Multi-Step GBNF ReAct Agentic Loop (`agentic_mode=True`)**:
+  - Uses grammar-constrained `json_schema` planning (`react_step`) across `max_agent_steps` (`1..6`) to autonomously select and chain `search_document`, `read_document_pages`, `query_table_data`, `inspect_page_visual`, `web_search`, `scrape_website`, `research_person`, `get_weather`, and `search_images`.
+  - **Per-Turn Tool-Call & Citation Deduplication**: Normalizes and hashes `(tool_name, args)` per turn to skip repeat calls with a `<system_notice>` redirect, and deduplicates citations by `(url_or_path, snippet)` with continuous `1..N` re-indexing.
+  - **Leaked Tool-JSON Cleanup & Synthesis Guardrails**: Strips stray `{"name": ..., "arguments": ...}` / `<tool_call>` payloads (`strip_leaked_tool_calls`), retries once in plain prose if synthesis emits only a tool JSON, and keeps synthesis prompts free of raw tool-calling directives.
+  - **Strict Local vs. Web Routing & CPU Token Budgeting**: Restricts `search_document` to user-uploaded/session files, auto-enables `web_search` in `agentic_mode=True` (unless `use_web=false`), and compacts planner/synthesis `<tool_output>` blocks (`_compact_observation_for_planner`, `_budget_observations_for_synthesis`) to keep edge/CPU latency low.
 - **Strict Multi-Tenant Isolation (`user_id` & `session_id`)**:
   - Full cryptographic and vector isolation for all ChromaDB collections (`chat_history`, `docs_rag`, `web_cache`, `image_index`) and in-RAM buffers.
   - Automatic tenant resolution cascade: Authenticated JWT Claims -> Request Body/Form fields -> HTTP Headers (`X-User-ID`, `X-Session-ID`) -> Auto-generated deterministic random tenant UUIDs (`user_<hex>`, `sess_<hex>`).
@@ -57,22 +62,24 @@ A production-grade FastAPI local LLM serving platform featuring **True Iteration
   - Safe `jsonable_encoder` serialization preventing non-serializable validation exceptions from tripping the maintenance kill switch.
   - Instant recovery endpoint: `POST /reset-kill-switch` to clear the emergency kill switch without server restarts.
 
-### 4. Authentication, User Management & Security
-- JWT authentication with Argon2 password hashing.
-- Role-based access control (`admin` and `user` roles).
-- Profile management, password change/reset, account activation/deactivation, and soft delete with restore capability.
-- Rate limiting via SlowAPI and global maintenance kill-switch middleware.
+### 5. Authentication, Persistence, MFA & Security
+- JWT authentication (access + refresh tokens, Redis token revocation) with Argon2 password hashing.
+- TOTP Multi-Factor Authentication (`pyotp`) & asynchronous Email OTP verification (`aiosmtplib`).
+- Fine-grained Role-Based Access Control (`admin`, promoted sub-admins with `referred_account_ids`, and `user` roles).
+- Full SQLite persistence hierarchy: Projects -> Conversations -> Branching Messages -> Tool Calls -> Citations -> Token Usage Ledger.
+- Rate limiting via SlowAPI + Redis middlewares (Idempotency, Body Size Limit, GZip, Request ID, and global Kill Switch).
 
 ---
 
 ## Tech Stack
 
-- **Framework**: FastAPI
+- **Framework**: FastAPI (with offline Swagger UI)
 - **LLM Runtime**: `llama-cpp-python` (GGUF / Vulkan / CUDA / CPU)
 - **Vector Database**: ChromaDB (Persistent local disk)
+- **Cache & Store**: Redis (Token blacklist, OTP/MFA state, Rate limiting, Idempotency)
 - **Vision / Multimodal**: `Qwen2-VL-2B-Instruct-Q4_K_M.gguf` + `mmproj-Qwen2-VL-2B-Instruct-f16.gguf`
-- **Database**: SQLite (via SQLAlchemy)
-- **Authentication**: JWT with Argon2 password hashing
+- **Database**: SQLite (via async SQLAlchemy + `aiosqlite`)
+- **Authentication**: JWT (`python-jose` / `PyJWT`), Argon2, TOTP (`pyotp`), Email OTP (`aiosmtplib`)
 - **Validation**: Pydantic v2
 - **Rate Limiting**: SlowAPI
 
@@ -92,6 +99,7 @@ python -m venv .venv
 source .venv/bin/activate  # Linux/Mac
 pip install -r requirements.txt
 ```
+*(Optional system packages on Linux/Docker: install `poppler-utils` for `pdftotext`/`pdftoppm` PDF extraction and scanned-page rendering, and `chromium` / `google-chrome` for Tier-2 JS/SPA headless scraping.)*
 
 ### 3. Configure `.env`
 ```env
@@ -189,16 +197,30 @@ Swagger UI is available offline at `http://localhost:8000/docs`.
 | POST | `/app/v1/chat/completions/upload` | Dedicated multipart upload endpoint for chatting with uploaded files/images/documents (PDF, DOCX, XLSX, CSV, ZIP, Code) with chained JSON `system_prompts` and tenant isolation |
 | POST | `/app/v1/chat/completions/code` | Dedicated Polyglot AST Coding endpoint with AST skeleton extraction, symbol indexing, and token-saving compression for large source files |
 | GET | `/app/v1/web_search/test` | Diagnostic endpoint to test live web search & ChromaDB `web_cache` ingestion |
-| GET | `/app/v1/history` | List stored entries from any ChromaDB collection (`chat_history`, `web_cache`, `image_index`, `docs_rag`) |
-| GET | `/app/v1/history/search` | Semantic vector search across any ChromaDB collection |
+| GET | `/app/v1/history` | List stored entries from any ChromaDB collection (`chat_history`, `web_cache`, `image_index`, `docs_rag`) with RBAC scoping |
+| GET | `/app/v1/history/search` | Semantic vector search across ChromaDB collections |
+| DELETE | `/app/v1/history/{session_id}` | Delete vector history for a specific session/conversation (own for users, any for Sole Admin) |
+| DELETE | `/app/v1/history` | Purge vector history collection (Sole Admin only) |
 | GET | `/app/v1/health` | LLM engine health check, queue depth, and memory metrics |
 | POST | `/reset-kill-switch` | Instant recovery endpoint to clear emergency kill switch without server restart |
 
-### Authentication & User Management (`/app/v1/users`)
+### Projects, Conversations, Messages, Citations & Usage (`/app/v1`)
+| Prefix | Description |
+|--------|-------------|
+| `/app/v1/projects` | Create, list, update, delete, and restore user Projects |
+| `/app/v1/conversations` | Create, list, rename, delete, and restore Conversations under Projects |
+| `/app/v1/messages` | Nested conversation message hierarchy (`{user_id: {project_id: {conversation_id: {message_id: ...}}}}`), branching, and edits |
+| `/app/v1/tool-calls` | Inspect/manage persisted ReAct tool call traces (`agent_trace` / `tool_calls`) |
+| `/app/v1/citations` | Inspect/manage persisted grounded source citations |
+| `/app/v1/usage` | Query per-user/conversation/model token usage ledger |
+
+### Authentication, MFA, Email OTP & Admin (`/app/v1`)
 | Method | Endpoint | Description | Access |
 |--------|----------|-------------|--------|
 | POST | `/app/v1/users/signup` | Register a new user | Public |
-| POST | `/app/v1/users/login` | Authenticate and obtain JWT token | Public |
+| POST | `/app/v1/users/login` | Authenticate and obtain access + refresh JWT tokens | Public |
+| POST | `/app/v1/users/refresh` | Refresh access token | Public |
+| POST | `/app/v1/users/logout` | Revoke active token in Redis | User |
 | GET | `/app/v1/users/me` | Get current user profile | User |
 | GET | `/app/v1/users/` | List all users | Admin |
 | GET | `/app/v1/users/{id}` | Get user by ID | User (own), Admin (any) |
@@ -210,6 +232,9 @@ Swagger UI is available offline at `http://localhost:8000/docs`.
 | POST | `/app/v1/users/{id}/deactivate` | Deactivate user | Admin |
 | GET | `/app/v1/users/deleted/list` | List soft-deleted users | Admin |
 | POST | `/app/v1/users/{id}/restore` | Restore soft-deleted user | Admin |
+| POST | `/app/v1/enroll/start`, `/enroll/verify`, `/disable`, `/status` | TOTP Multi-Factor Authentication management | User |
+| POST | `/app/v1/email_otp/*` | Email OTP verification routes (`aiosmtplib`) | Public / User |
+| POST/GET/DELETE | `/app/v1/admin/*` | Granular permissions, user promotion (`referred_account_ids`), and RBAC management | Admin |
 
 ---
 
@@ -236,6 +261,25 @@ curl -X POST "http://localhost:8000/app/v1/chat/completions" \
     "use_orchestrator": true,
     "use_web": true,
     "use_rag": false
+  }'
+```
+
+### 2a. Chat Completion with Autonomous ReAct Agent (`agentic_mode=true`)
+```bash
+curl -X POST "http://localhost:8000/app/v1/chat/completions" \
+  -H "Authorization: Bearer <YOUR_JWT_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+    "messages": [
+      {"role": "user", "content": "Check my uploaded CV and search the internet for matching Python jobs in Dubai"}
+    ],
+    "temperature": 0.2,
+    "max_tokens": 1024,
+    "agentic_mode": true,
+    "max_agent_steps": 3,
+    "use_web": true,
+    "use_rag": true
   }'
 ```
 
@@ -322,29 +366,41 @@ curl -X POST "http://localhost:8000/reset-kill-switch"
 llm-local-chat-api/
 ├── App/
 │   ├── api/
+│   │   ├── databases/               # SQLAlchemy ORM tables (Users, Chat, Projects, Conversations, Messages, Citations, Usage)
 │   │   ├── dependencies/
 │   │   │   ├── auth.py              # JWT & Argon2 password utilities
-│   │   │   └── sqlite_connector.py  # SQLAlchemy session management
+│   │   │   ├── permissions.py       # RBAC & referred_account_ids enforcement
+│   │   │   └── sqlite_connector.py  # Async SQLAlchemy session management
 │   │   └── v1/
-│   │       ├── LlmChatEp.py         # Chat, Vision, History, Web Search & Model routes
-│   │       └── Users.py             # User & Admin management routes
+│   │       ├── LlmChatEp.py         # Chat, Upload, Code AST, ReAct Loop, Vision, History & Model routes
+│   │       ├── Users.py             # User auth, signup, login, refresh, logout & management routes
+│   │       ├── Admin.py             # Admin RBAC & user promotion routes
+│   │       ├── MFA.py               # TOTP MFA enrollment & verification routes
+│   │       ├── EmailOTP.py          # Email OTP routes
+│   │       ├── Projects.py          # Project CRUD routes
+│   │       ├── Conversations.py     # Conversation CRUD routes
+│   │       ├── Messages.py          # Branching message hierarchy routes
+│   │       ├── MessageToolCalls.py  # Tool-call persistence routes
+│   │       ├── MessageCitations.py  # Citation persistence routes
+│   │       └── UsageLedger.py       # Token usage ledger routes
 │   ├── core/
 │   │   ├── AsyncLLM.py              # True Continuous Batching GGUF engine & LCEL Runnables
-│   │   ├── orchestrator.py          # ChromaDB RAG, DuckDuckGo/RSS/YouTube Web Search & Qwen2-VL Vision
+│   │   ├── orchestrator.py          # ChromaDB RAG, Web Search/YouTube/Scraper, AST Processor & Qwen2-VL Vision
+│   │   ├── RedisConnector.py        # Async Redis client
+│   │   ├── email_sender.py          # Async SMTP email OTP delivery (`aiosmtplib`)
+│   │   ├── mfa_crypto.py            # TOTP secret encryption helpers
 │   │   ├── exceptions.py            # Custom AppError exception hierarchy
 │   │   ├── settings.py              # Pydantic Settings configuration
 │   │   └── LoggingInit.py           # Rotating file & console logging
-│   ├── models/
-│   │   ├── llmModels.py             # OpenAI-compatible ChatRequest, ChatMessage, ChatResponse
-│   │   └── userModels.py            # User Pydantic models
-│   ├── repository/
-│   │   ├── llmRepository.py         # AsyncLLM repository lifecycle & request dispatch
-│   │   └── userRepository.py        # User SQLite CRUD operations
-│   └── schemas/
-│       └── userSchemas.py           # SQLAlchemy ORM models
-├── tests/
-│   └── test_orchestrator.py         # Pytest suite for RAG, Web Search, SSRF, Grounding & Vision
+│   ├── middleware/                  # Rate limit, Kill-Switch, Body Size, GZip, Request-ID & Idempotency middlewares
+│   ├── models/                      # Pydantic schemas (`L.py`, `Permissions.py`, `chatCrudModels.py`, etc.)
+│   ├── repository/                  # Data access repositories (`llmRepository.py`, `chatRepository.py`, `userRepository.py`, etc.)
+│   ├── services/                    # Business logic services (`llm_service.py`, `chat_persistence_service.py`, etc.)
+│   └── store/                       # Redis stores (`token_store.py`, `idempotency_store.py`, `mfa_store.py`, `otp_store.py`)
+├── tests/                           # Pytest & live RBAC/persistence/orchestrator integration suites
 ├── main.py                          # FastAPI entry point & centralized @app.exception_handler definitions
+├── requirements.txt                 # Unpinned Python dependencies
+├── Dockerfile                       # Vulkan-enabled llama-cpp-python container definition
 ├── .env                             # Environment variables
 └── app.db                           # SQLite database (auto-created)
 ```

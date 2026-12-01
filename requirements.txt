@@ -7,6 +7,7 @@ uvicorn[standard]
 starlette
 python-multipart
 email-validator
+fastapi-offline-swagger-ui
 
 # ============================================
 # Rate Limiting (THE FIX)
@@ -26,15 +27,23 @@ typing-extensions
 # Auth & Security
 # ============================================
 python-jose
+PyJWT
 passlib
 cryptography
 argon2-cffi
+pyotp
+aiosmtplib
 rsa
 ecdsa
 pyasn1
 bcrypt
 cffi
 pycparser
+
+# ============================================
+# Cache & Session Store
+# ============================================
+redis
 
 # ============================================
 # Database
