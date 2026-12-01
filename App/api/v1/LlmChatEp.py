@@ -3,7 +3,9 @@ from App.services.llm_service import LlmService, get_llm_service, llm_service
 from App.repository.llmRepository import llmChatRepo
 from App.core.orchestrator import (
     ChatOrchestrator,
+    deduplicate_citations,
     detect_upload_kind,
+    strip_leaked_tool_calls,
     strip_ungrounded_citations,
 )
 from App.api.dependencies.auth import decode_jwt, get_admin_user, get_current_active_user
@@ -401,6 +403,78 @@ def _map_compact_react_arg(tool_name: str, raw_arg: str) -> dict[str, Any]:
     return {"query": arg}
 
 
+def _normalize_tool_args_key(tool_name: str, args: dict[str, Any]) -> str:
+    """Hash `(tool_name, normalized_args)` per turn to catch identical or near-identical duplicate calls."""
+    import hashlib as _hashlib
+    import re as _re
+
+    norm: dict[str, Any] = {}
+    for k in sorted(args.keys()):
+        if k in ("focus_query", "hint_urls"):
+            continue
+        v = args[k]
+        if isinstance(v, str):
+            norm[k] = _re.sub(r"\s+", " ", v.strip().lower())
+        else:
+            norm[k] = v
+    payload = f"{tool_name.strip().lower()}:{json.dumps(norm, sort_keys=True)}"
+    return _hashlib.sha256(payload.encode("utf-8", errors="ignore")).hexdigest()[:24]
+
+
+def _compact_observation_for_planner(obs_entry: str, max_chars: int = 750) -> str:
+    """Keep planner prompt fast on mobile/CPU by summarizing older/long tool outputs to top concise snippets."""
+    if len(obs_entry) <= max_chars:
+        return obs_entry
+    head_end = obs_entry.find(">\n")
+    if head_end != -1:
+        header = obs_entry[: head_end + 2]
+        body = obs_entry[head_end + 2 :]
+        budget = max(200, max_chars - len(header) - 40)
+        return f"{header}{body[:budget].rstrip()}... [truncated]\n</tool_output>"
+    return obs_entry[:max_chars].rstrip() + "... [truncated]"
+
+
+def _budget_observations_for_synthesis(
+    observations_log: list[str],
+    max_total_chars: int = 5200,
+    max_per_obs_chars: int = 1800,
+) -> str:
+    """Keep final synthesis prompt within CPU token budget while preserving recent numbered citations."""
+    if not observations_log:
+        return ""
+    trimmed: list[str] = []
+    for entry in observations_log[-4:]:
+        trimmed.append(_compact_observation_for_planner(entry, max_chars=max_per_obs_chars))
+    bundle = "\n\n".join(trimmed)
+    if len(bundle) > max_total_chars:
+        per_entry = max(500, max_total_chars // len(trimmed))
+        trimmed = [_compact_observation_for_planner(e, max_chars=per_entry) for e in trimmed]
+        bundle = "\n\n".join(trimmed)
+    return f"<agent_tool_observations>\n{bundle}\n</agent_tool_observations>"
+
+
+def _extract_json_dict_fallback(raw: str) -> dict[str, Any] | None:
+    """Extract first valid JSON dict from planner output if model wrapped it in prose or markdown."""
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw.strip())
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    decoder = json.JSONDecoder()
+    for i, ch in enumerate(raw):
+        if ch == "{":
+            try:
+                obj, _ = decoder.raw_decode(raw[i:])
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                continue
+    return None
+
+
 async def _execute_hybrid_react_loop(
     *,
     service: LlmService,
@@ -461,7 +535,7 @@ async def _execute_hybrid_react_loop(
         if not parsed_calls:
             return {
                 "stream_messages": None,
-                "content": step_content,
+                "content": strip_leaked_tool_calls(step_content),
                 "tool_calls": None,
                 "finish_reason": meta.get("finish_reason", "stop"),
                 "usage": total_usage,
@@ -523,11 +597,11 @@ async def _execute_hybrid_react_loop(
         internal_tool_names = [n for n in internal_tool_names if n != "get_weather"]
 
     _full_tool_catalog = {
-        "search_document": "- search_document: Search user's uploaded/local session documents in ChromaDB (`query_or_arg` = search keywords)",
+        "search_document": "- search_document: Search ONLY user-uploaded files, CV, and local session documents in ChromaDB. Do NOT use for live internet jobs, news, or external websites (`query_or_arg` = search keywords)",
         "read_document_pages": "- read_document_pages: Read exact page numbers from uploaded document (`query_or_arg` = e.g. '1' or '2-4')",
         "query_table_data": "- query_table_data: Compute exact sum/average/filter on CSV or table columns (`query_or_arg` = column or filter)",
         "get_weather": "- get_weather: Get real-time live weather for a specific city (`query_or_arg` = exact city name ONLY)",
-        "web_search": "- web_search: Search live internet & news for recent facts/winners (`query_or_arg` = search query)",
+        "web_search": "- web_search: Search live internet & news for recent facts/jobs/winners (`query_or_arg` = search query)",
         "scrape_website": "- scrape_website: Deeply scrape a REAL public URL (GitHub profile/repo -> drills into repos, README, file tree & code; Website -> crawls relevant sub-links; `query_or_arg` = real https:// URL ONLY, NEVER invent example.com or USERNAME)",
         "research_person": "- research_person: Multi-platform public profile search across GitHub (with repo inspection), LinkedIn public index, Indeed/career sites, and portfolios (`query_or_arg` = person name + optional handle/role)",
         "search_images": "- search_images: Search previously uploaded/described images & OCR in this session (`query_or_arg` = visual/OCR keywords)",
@@ -557,7 +631,14 @@ async def _execute_hybrid_react_loop(
         )
     )
 
+    from App.core.orchestrator import _citation_dedup_key
+
     observations_log: list[str] = []
+    planner_obs_log: list[str] = []
+    seen_cit_keys: set[tuple[str, str]] = {
+        _citation_dedup_key(c) for c in (orch_ctx.citations if orch_ctx is not None else [])
+    }
+    dup_warned = False
 
     for step_idx in range(1, steps_limit + 1):
         # On Step 1, only force action='call_tool' when the query itself explicitly needs external tools (never on pure memory recall)
@@ -580,8 +661,9 @@ async def _execute_hybrid_react_loop(
         }
 
         obs_section = (
-            "\n\n[Completed Tool Observations So Far]:\n" + "\n\n".join(observations_log)
-            if observations_log
+            "\n\n[Completed Tool Observations So Far]:\n"
+            + "\n\n".join(planner_obs_log[-3:])
+            if planner_obs_log
             else "\n\n[Completed Tool Observations So Far]: None yet."
         )
         planner_msgs = [
@@ -620,9 +702,8 @@ async def _execute_hybrid_react_loop(
         total_usage["completion_tokens"] += u_p.get("completion_tokens", 0)
         total_usage["total_tokens"] += u_p.get("total_tokens", 0)
 
-        try:
-            decision = json.loads(plan_raw.strip())
-        except Exception:
+        decision = _extract_json_dict_fallback(plan_raw)
+        if decision is None:
             logger.warning(f"Planner JSON parse fallback on raw={plan_raw!r}")
             break
 
@@ -639,9 +720,16 @@ async def _execute_hybrid_react_loop(
             t_args["focus_query"] = user_q
         elif t_name == "research_person" and remembered_urls:
             t_args["hint_urls"] = remembered_urls
-        sig_key = f"{t_name}:{json.dumps(t_args, sort_keys=True)}"
+        sig_key = _normalize_tool_args_key(t_name, t_args)
         if sig_key in seen_calls:
-            logger.info(f"🔁 [Agent Step {step_idx}] Duplicate call {sig_key} prevented; moving to final synthesis")
+            logger.info(f"🔁 [Agent Step {step_idx}] Duplicate call {t_name}({t_args}) [hash={sig_key}] prevented")
+            if not dup_warned and step_idx < steps_limit and len(internal_tool_names) > 1:
+                dup_warned = True
+                planner_obs_log.append(
+                    f"<system_notice>Already executed {t_name} with these arguments; do NOT repeat {t_name}. "
+                    f"Either use another tool or set action='final_answer'.</system_notice>"
+                )
+                continue
             break
         seen_calls.add(sig_key)
 
@@ -653,10 +741,14 @@ async def _execute_hybrid_react_loop(
             user_id=user_id,
             session_id=session_id,
             start_citation_idx=next_cit_idx,
+            existing_citation_keys=seen_cit_keys,
         )
         step_ms = round((time.perf_counter() - t_step0) * 1000, 2)
         if orch_ctx is not None and new_cits:
+            for c in new_cits:
+                seen_cit_keys.add(_citation_dedup_key(c))
             orch_ctx.citations.extend(new_cits)
+            orch_ctx.citations = deduplicate_citations(orch_ctx.citations)
 
         logger.info(f"🤖 [Agent Step {step_idx}/{steps_limit}] {t_name}({t_args}) -> {len(tool_obs)} chars in {step_ms}ms")
         agent_trace.append({
@@ -667,12 +759,14 @@ async def _execute_hybrid_react_loop(
             "citations_added": len(new_cits),
             "observation_preview": tool_obs[:240],
         })
-        observations_log.append(f"<tool_output step='{step_idx}' tool='{t_name}' args='{json.dumps(t_args)}'>\n{tool_obs}\n</tool_output>")
+        obs_entry = f"<tool_output step='{step_idx}' tool='{t_name}' args='{json.dumps(t_args)}'>\n{tool_obs}\n</tool_output>"
+        observations_log.append(obs_entry)
+        planner_obs_log.append(_compact_observation_for_planner(obs_entry, max_chars=750))
 
-    # Assemble clean synthesis messages with all gathered <tool_output> blocks
+    # Assemble clean synthesis messages with budgeted <tool_output> blocks (CPU/mobile token guard)
     synthesis_messages = [dict(m) for m in base_messages]
     if observations_log:
-        obs_bundle = "<agent_tool_observations>\n" + "\n\n".join(observations_log) + "\n</agent_tool_observations>"
+        obs_bundle = _budget_observations_for_synthesis(observations_log)
         for i in range(len(synthesis_messages) - 1, -1, -1):
             if synthesis_messages[i].get("role") == "user":
                 synthesis_messages[i] = {
@@ -698,12 +792,31 @@ async def _execute_hybrid_react_loop(
     synth_prompt = await service.format_messages_native(synthesis_messages, tools=None)
     async with orch.vram_gate:
         ai_final = await service.chat_with_metadata(prompt=synth_prompt, **gen_kwargs)
-    final_content = ai_final.content if hasattr(ai_final, "content") else str(ai_final)
+    raw_final_content = ai_final.content if hasattr(ai_final, "content") else str(ai_final)
     meta_f = getattr(ai_final, "response_metadata", {}) or {}
     u_f = meta_f.get("usage", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
     total_usage["prompt_tokens"] += u_f.get("prompt_tokens", 0)
     total_usage["completion_tokens"] += u_f.get("completion_tokens", 0)
     total_usage["total_tokens"] += u_f.get("total_tokens", 0)
+
+    final_content = strip_leaked_tool_calls(raw_final_content)
+    if not final_content.strip() and raw_final_content.strip():
+        # Model emitted only a raw tool-call JSON block during synthesis; retry once in plain text
+        retry_msgs = [dict(m) for m in synthesis_messages]
+        retry_msgs.append({
+            "role": "user",
+            "content": "Do NOT output JSON or call tools. Write your final answer in clear natural text based on the observations above.",
+        })
+        retry_prompt = await service.format_messages_native(retry_msgs, tools=None)
+        async with orch.vram_gate:
+            ai_retry = await service.chat_with_metadata(prompt=retry_prompt, **gen_kwargs)
+        retry_raw = ai_retry.content if hasattr(ai_retry, "content") else str(ai_retry)
+        meta_r = getattr(ai_retry, "response_metadata", {}) or {}
+        u_r = meta_r.get("usage", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+        total_usage["prompt_tokens"] += u_r.get("prompt_tokens", 0)
+        total_usage["completion_tokens"] += u_r.get("completion_tokens", 0)
+        total_usage["total_tokens"] += u_r.get("total_tokens", 0)
+        final_content = strip_leaked_tool_calls(retry_raw)
 
     return {
         "stream_messages": None,
@@ -1021,8 +1134,11 @@ async def completion(
                 if not completed_normally:
                     await service.cancel_request(stream_task_id)
                     stream_usage = service.pop_last_usage(stream_task_id)
+                if orch_ctx is not None and orch_ctx.citations:
+                    orch_ctx.citations = deduplicate_citations(orch_ctx.citations)
                 final_answer = "".join(collected)
                 if final_answer:
+                    final_answer = strip_leaked_tool_calls(final_answer)
                     final_answer = strip_ungrounded_citations(
                         final_answer, orch_ctx.citations if orch_ctx else None
                     )
@@ -1096,7 +1212,10 @@ async def completion(
         tool_calls = None
         finish_reason = meta.get("finish_reason", "stop")
 
+    if orch_ctx is not None and orch_ctx.citations:
+        orch_ctx.citations = deduplicate_citations(orch_ctx.citations)
     if content and not tool_calls:
+        content = strip_leaked_tool_calls(content)
         content = strip_ungrounded_citations(content, orch_ctx.citations if orch_ctx else None)
 
     if orch_ctx is not None and content:
@@ -1996,7 +2115,10 @@ async def chat_with_uploaded_image(
         extracted_calls = None
         finish_reason = "stop"
 
+    if orch_ctx.citations:
+        orch_ctx.citations = deduplicate_citations(orch_ctx.citations)
     if content and not extracted_calls:
+        content = strip_leaked_tool_calls(content)
         content = strip_ungrounded_citations(content, orch_ctx.citations)
 
     if content:
@@ -2082,7 +2204,7 @@ async def chat_with_uploaded_code(
         description="False = Fast AST analysis; True = Multi-step ReAct Agentic mode with AST/RAG/Web tools",
     ),
     max_agent_steps: int = Form(default=3, description="Max ReAct agent hops when agentic_mode=True (1..6)"),
-    use_web: bool | None = Form(default=False),
+    use_web: bool | None = Form(default=None),
     use_rag: bool | None = Form(default=True),
     temperature: float | None = Form(default=0.2),
     max_tokens: int | None = Form(default=1024),
@@ -2238,7 +2360,7 @@ async def chat_with_uploaded_code(
         active_code_tools = _merge_agentic_and_client_tools(
             orch,
             None,
-            allow_web=(use_web is not False or agentic_mode),
+            allow_web=(use_web is not False),
             allow_rag=has_code_docs,
             has_local_images=has_code_imgs,
             allow_weather=_has_weather_intent(prompt),
@@ -2272,7 +2394,10 @@ async def chat_with_uploaded_code(
         meta = getattr(ai_msg, "response_metadata", {}) or {}
         exact_usage = meta.get("usage", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
 
+    if orch_ctx.citations:
+        orch_ctx.citations = deduplicate_citations(orch_ctx.citations)
     if content and not code_tool_calls:
+        content = strip_leaked_tool_calls(content)
         content = strip_ungrounded_citations(content, orch_ctx.citations)
 
     await orch.memory.record_chat_turn(

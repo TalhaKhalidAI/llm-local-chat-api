@@ -4249,6 +4249,7 @@ class IntentRouter:
         force_web: Optional[bool] = None,
         force_rag: Optional[bool] = None,
         has_tenant_docs: bool = False,
+        agentic_mode: bool = False,
     ) -> RouteDecision:
         q = query.strip()
         direct_urls = extract_urls_from_text(q)
@@ -4258,7 +4259,8 @@ class IntentRouter:
         if explicit_rag and force_web is None and not direct_urls and not cls.EXPLICIT_WEB_OVERRIDE.search(q):
             web_match = False
 
-        use_web = bool(direct_urls) or (force_web if force_web is not None else web_match)
+        # In agentic_mode, auto-enable web unless force_web=False was explicitly passed
+        use_web = bool(direct_urls) or (force_web if force_web is not None else (web_match or agentic_mode))
         # 2-layer deterministic gate: only auto-enable RAG if the tenant actually has indexed documents or explicitly requested RAG
         use_rag = has_document or (force_rag if force_rag is not None else (explicit_rag and has_tenant_docs))
         use_image_search = bool(cls.IMAGE_SEARCH_PATTERNS.search(q)) and not has_image
@@ -4289,6 +4291,107 @@ def strip_ungrounded_citations(text: str, citations: Optional[List[Any]]) -> str
         cleaned = re.sub(r"[ \t]*\[\d+(?:\s*,\s*\d+)*\]", "", cleaned)
         parts[i] = cleaned
     return "".join(parts).strip()
+
+
+def _is_leaked_tool_obj(obj: Any) -> bool:
+    """Return True if parsed JSON dict matches an internal/OpenAI tool call payload."""
+    if not isinstance(obj, dict):
+        return False
+    fn = obj.get("function") if isinstance(obj.get("function"), dict) else obj
+    if isinstance(fn, dict) and isinstance(fn.get("name"), str) and (
+        "arguments" in fn or "parameters" in fn
+    ):
+        return True
+    if (
+        isinstance(obj.get("action"), str)
+        and obj.get("action") in ("call_tool", "final_answer")
+        and isinstance(obj.get("tool_name"), str)
+    ):
+        return True
+    return False
+
+
+def strip_leaked_tool_calls(text: str) -> str:
+    """
+    Strip raw/leaked tool-call JSON payloads (e.g. `{"name": "search_document", "arguments": {...}}`
+    or `<tool_call>...</tool_call>` or fenced tool JSON) from user-facing assistant text.
+    """
+    if not text:
+        return text or ""
+
+    # 1. Remove <tool_call>...</tool_call> tags wrapping tool JSON
+    cleaned = re.sub(
+        r"<tool_call>\s*\{[\s\S]*?\}\s*</tool_call>",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    # 2. Remove fenced ```json ... ``` blocks whose entire payload is a tool-call object
+    def _replace_fence(m: re.Match) -> str:
+        inner = (m.group(1) or "").strip()
+        try:
+            obj = json.loads(inner)
+            if _is_leaked_tool_obj(obj):
+                return ""
+        except Exception:
+            pass
+        return m.group(0)
+
+    cleaned = re.sub(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", _replace_fence, cleaned, flags=re.IGNORECASE)
+
+    # 3. Scan for inline balanced JSON objects matching tool-call schema
+    decoder = json.JSONDecoder()
+    out_parts: List[str] = []
+    pos = 0
+    n = len(cleaned)
+    while pos < n:
+        brace_idx = cleaned.find("{", pos)
+        if brace_idx == -1:
+            out_parts.append(cleaned[pos:])
+            break
+        out_parts.append(cleaned[pos:brace_idx])
+        try:
+            obj, end_offset = decoder.raw_decode(cleaned[brace_idx:])
+            if _is_leaked_tool_obj(obj):
+                pos = brace_idx + end_offset
+                continue
+        except Exception:
+            pass
+        out_parts.append("{")
+        pos = brace_idx + 1
+
+    result = "".join(out_parts)
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result.strip()
+
+
+def _citation_dedup_key(cit: Any) -> tuple[str, str]:
+    """Canonical deduplication key `(normalized_url_or_path, normalized_snippet_prefix)`."""
+    if isinstance(cit, dict):
+        url_or_path = str(cit.get("url_or_path") or "")
+        snippet = str(cit.get("snippet") or "")
+    else:
+        url_or_path = str(getattr(cit, "url_or_path", "") or "")
+        snippet = str(getattr(cit, "snippet", "") or "")
+    norm_path = url_or_path.strip().lower()
+    norm_snip = re.sub(r"\s+", " ", snippet).strip().lower()[:140]
+    return (norm_path, norm_snip)
+
+
+def deduplicate_citations(citations: Optional[List[SourceCitation]]) -> List[SourceCitation]:
+    """Deduplicate citations by `(url_or_path, snippet)` while preserving order and 1..N indexing."""
+    if not citations:
+        return []
+    seen: set[tuple[str, str]] = set()
+    unique: List[SourceCitation] = []
+    for cit in citations:
+        key = _citation_dedup_key(cit)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(cit.model_copy(update={"index": len(unique) + 1}))
+    return unique
 
 
 # =============================================================================
@@ -4348,7 +4451,10 @@ class ChatOrchestrator:
             "type": "function",
             "function": {
                 "name": "search_document",
-                "description": "Semantic and BM25 keyword search inside the uploaded document.",
+                "description": (
+                    "Search ONLY user-uploaded files, CV, and internal session knowledge base documents. "
+                    "Do NOT use for live internet jobs, news, weather, or external websites (use web_search instead)."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -4528,13 +4634,26 @@ class ChatOrchestrator:
         user_id: str = "default_user",
         session_id: str = "default_session",
         start_citation_idx: int = 1,
+        existing_citation_keys: Optional[set[tuple[str, str]]] = None,
     ) -> Tuple[str, List[SourceCitation]]:
         """
         Execute built-in document/web/weather tools strictly isolated to `(user_id, session_id)`
         and return `(formatted_observation_text, new_citations)` with numbered `[idx]` tags.
         """
         new_cits: List[SourceCitation] = []
+        seen_cits: set[tuple[str, str]] = set(existing_citation_keys or ())
         idx = start_citation_idx
+
+        def _register_cit(cit: SourceCitation) -> Optional[SourceCitation]:
+            nonlocal idx
+            key = _citation_dedup_key(cit)
+            if key in seen_cits:
+                return None
+            seen_cits.add(key)
+            numbered = cit.model_copy(update={"index": idx})
+            new_cits.append(numbered)
+            idx += 1
+            return numbered
 
         if tool_name == "search_document":
             q = str(arguments.get("query", "")).strip()
@@ -4551,15 +4670,17 @@ class ChatOrchestrator:
                 p_num = meta.get("page_number")
                 title_lbl = f"{meta.get('title', 'Document')} (p.{p_num})" if p_num else meta.get("title", "Local Document")
                 snippet = h["document"][:900]
-                new_cits.append(SourceCitation(
+                added = _register_cit(SourceCitation(
                     index=idx,
                     source_type="rag",
                     title=title_lbl,
                     url_or_path=meta.get("source", "docs_rag"),
                     snippet=snippet[:220],
                 ))
-                out_blocks.append(f"[{idx}] (Doc: {title_lbl})\n{snippet}")
-                idx += 1
+                if added is not None:
+                    out_blocks.append(f"[{added.index}] (Doc: {title_lbl})\n{snippet}")
+            if not out_blocks:
+                return "Already retrieved identical document sections earlier in this turn.", []
             return "\n\n".join(out_blocks), new_cits
 
         if tool_name == "read_document_pages":
@@ -4634,16 +4755,16 @@ class ChatOrchestrator:
                 return f"Could not retrieve live weather for '{loc}'.", []
             out_blocks = []
             for w in wx_hits:
-                new_cits.append(SourceCitation(
+                added = _register_cit(SourceCitation(
                     index=idx,
                     source_type="web",
                     title=w["title"],
                     url_or_path=w["url"],
                     snippet=w["snippet"][:220],
                 ))
-                out_blocks.append(f"[{idx}] ({w['title']} - {w['url']})\n{w['snippet']}")
-                idx += 1
-            return "\n\n".join(out_blocks), new_cits
+                if added is not None:
+                    out_blocks.append(f"[{added.index}] ({w['title']} - {w['url']})\n{w['snippet']}")
+            return ("\n\n".join(out_blocks) or "Already retrieved identical weather data earlier in this turn."), new_cits
 
         if tool_name == "scrape_website":
             url = str(arguments.get("url", "")).strip()
@@ -4666,16 +4787,16 @@ class ChatOrchestrator:
             for h in hits:
                 meta = h.get("metadata") or {}
                 snip = h["document"][:950]
-                new_cits.append(SourceCitation(
+                added = _register_cit(SourceCitation(
                     index=idx,
                     source_type="web",
                     title=meta.get("title", url),
                     url_or_path=meta.get("url", url),
                     snippet=snip[:220],
                 ))
-                out_blocks.append(f"[{idx}] ({meta.get('title', 'Web')} - {meta.get('url', url)})\n{snip}")
-                idx += 1
-            return "\n\n".join(out_blocks), new_cits
+                if added is not None:
+                    out_blocks.append(f"[{added.index}] ({meta.get('title', 'Web')} - {meta.get('url', url)})\n{snip}")
+            return ("\n\n".join(out_blocks) or f"Already retrieved identical content from '{url}' earlier in this turn."), new_cits
 
         if tool_name == "research_person":
             q = str(arguments.get("query", "")).strip()
@@ -4692,16 +4813,16 @@ class ChatOrchestrator:
             for h in hits:
                 meta = h.get("metadata") or {}
                 snip = h["document"][:950]
-                new_cits.append(SourceCitation(
+                added = _register_cit(SourceCitation(
                     index=idx,
                     source_type="web",
                     title=meta.get("title", "Public Profile"),
                     url_or_path=meta.get("url", ""),
                     snippet=snip[:220],
                 ))
-                out_blocks.append(f"[{idx}] ({meta.get('title', 'Public Profile')} - {meta.get('url', '')})\n{snip}")
-                idx += 1
-            return "\n\n".join(out_blocks), new_cits
+                if added is not None:
+                    out_blocks.append(f"[{added.index}] ({meta.get('title', 'Public Profile')} - {meta.get('url', '')})\n{snip}")
+            return ("\n\n".join(out_blocks) or f"Already retrieved identical profile data for '{q}' earlier in this turn."), new_cits
 
         if tool_name == "web_search":
             q = str(arguments.get("query", "")).strip()
@@ -4719,16 +4840,16 @@ class ChatOrchestrator:
             for h in hits:
                 meta = h.get("metadata") or {}
                 snip = h["document"][:900]
-                new_cits.append(SourceCitation(
+                added = _register_cit(SourceCitation(
                     index=idx,
                     source_type="web",
                     title=meta.get("title", "Web Result"),
                     url_or_path=meta.get("url", ""),
                     snippet=snip[:220],
                 ))
-                out_blocks.append(f"[{idx}] ({meta.get('title', 'Web')} - {meta.get('url', '')})\n{snip}")
-                idx += 1
-            return "\n\n".join(out_blocks), new_cits
+                if added is not None:
+                    out_blocks.append(f"[{added.index}] ({meta.get('title', 'Web')} - {meta.get('url', '')})\n{snip}")
+            return ("\n\n".join(out_blocks) or f"Already retrieved identical web results for '{q}' earlier in this turn."), new_cits
 
         if tool_name == "search_images":
             q = str(arguments.get("query", "")).strip()
@@ -4741,16 +4862,16 @@ class ChatOrchestrator:
                 meta = h.get("metadata") or {}
                 img_id = meta.get("image_id", "session_image")
                 snip = h["document"][:800]
-                new_cits.append(SourceCitation(
+                added = _register_cit(SourceCitation(
                     index=idx,
                     source_type="vision",
                     title=f"Session Image ({img_id})",
                     url_or_path=img_id,
                     snippet=snip[:220],
                 ))
-                out_blocks.append(f"[{idx}] (Session Image {img_id})\n{snip}")
-                idx += 1
-            return "\n\n".join(out_blocks), new_cits
+                if added is not None:
+                    out_blocks.append(f"[{added.index}] (Session Image {img_id})\n{snip}")
+            return ("\n\n".join(out_blocks) or "Already retrieved identical image matches earlier in this turn."), new_cits
 
         return f"Unknown internal tool '{tool_name}'.", []
 
@@ -4825,6 +4946,7 @@ class ChatOrchestrator:
             force_web=force_web,
             force_rag=force_rag,
             has_tenant_docs=has_tenant_docs,
+            agentic_mode=agentic_mode,
         )
         metrics["router_ms"] = round((time.perf_counter() - t0) * 1000, 2)
 
@@ -5154,12 +5276,8 @@ class ChatOrchestrator:
             )
         if agentic_mode:
             core_directives.append(
-                "[AGENTIC REACT ORCHESTRATOR MODE]:\n"
-                "You are operating as an autonomous multi-step AI agent. "
-                "If answering accurately requires live web facts, live weather, scraping a URL, or querying uploaded documents, "
-                'call the appropriate tool first by outputting ONLY the JSON tool call `{"name": "...", "arguments": {...}}`. '
-                "After receiving `<tool_output>`, inspect whether you need another follow-up tool call or have sufficient verified facts to write the final answer. "
-                "Only cite numbered sources when `<tool_output>` or `<context>` explicitly provides them; otherwise write plain prose without bracketed reference numbers."
+                "Answer directly in clear, natural prose without printing raw JSON tool calls, fake tool outputs, or prefixes like 'Tool Output:'. "
+                "Only cite numbered sources when verified `<agent_tool_observations>` or `<context>` explicitly provides them; otherwise write plain prose without bracketed reference numbers."
             )
         elif citations:
             core_directives.append(
@@ -5239,7 +5357,7 @@ class ChatOrchestrator:
             user_id=uid,
             session_id=sid,
             route=route,
-            citations=citations,
+            citations=deduplicate_citations(citations),
             vision_report=vision_report,
             document_report=document_report,
             matched_images=matched_images,
