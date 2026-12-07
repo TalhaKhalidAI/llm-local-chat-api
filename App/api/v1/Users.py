@@ -26,6 +26,7 @@ from App.models.userModels import (
     SignupRequest,
     SignupResponse,
     UserData,
+    UserPermissionsResponse,
     UserUpdateRequest,
     ChangePasswordRequest,
     ResetPasswordRequest,
@@ -159,6 +160,20 @@ async def get_current_user_profile(
     """Get current authenticated user's profile."""
     service = UserService(db)
     return await service.get_user_profile(current_user["id"])
+
+
+@router.get("/me/permissions", response_model=UserPermissionsResponse)
+async def get_current_user_permissions(
+    current_user: dict = Depends(get_current_user),
+):
+    """Get current authenticated user's granular permissions and role flags."""
+    return UserPermissionsResponse(
+        user_id=current_user["id"],
+        role=current_user.get("role", "user"),
+        is_admin=bool(current_user.get("is_admin", False)),
+        permissions=current_user.get("permissions") or {},
+        referred_account_ids=current_user.get("referred_account_ids") or [],
+    )
 
 
 @router.get("/", response_model=UserListResponse)

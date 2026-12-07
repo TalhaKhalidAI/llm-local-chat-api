@@ -79,6 +79,7 @@ from App.core.exceptions import (
     VisionModelNotFoundError,
     VisionModelNotLoadedError,
 )
+from App.core.system_prompts import DEFAULT_ASSISTANT_PERSONA
 from App.core.settings import settings
 
 logger = logging.getLogger("orchestrator")
@@ -5238,7 +5239,7 @@ class ChatOrchestrator:
         # =============================================================
         # LAYER 1: Core System Directives (Model Identity + Hard Guardrails)
         # =============================================================
-        sys_sections: List[str] = [base_model_persona]
+        sys_sections: List[str] = [base_model_persona, DEFAULT_ASSISTANT_PERSONA]
 
         explicit_local_doc_query = bool(
             force_rag is True

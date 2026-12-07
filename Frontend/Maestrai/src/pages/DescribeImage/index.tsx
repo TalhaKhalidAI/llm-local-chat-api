@@ -1,0 +1,207 @@
+import { useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { AppShell } from '../../components/MaestraiBrand';
+
+function DescribeImage() {
+  const navigate = useNavigate();
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [image, setImage] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [focusHint, setFocusHint] = useState('');
+  const [saveToConversation, setSaveToConversation] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [error, setError] = useState('');
+  const [describeRequested, setDescribeRequested] = useState(false);
+
+  useEffect(() => {
+    if (previewUrl) return () => URL.revokeObjectURL(previewUrl);
+  }, [previewUrl]);
+
+  const selectImage = (file?: File) => {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setError('Choose an image file to continue.');
+      return;
+    }
+
+    setImage(file);
+    setPreviewUrl(URL.createObjectURL(file));
+    setError('');
+    setDescribeRequested(false);
+  };
+
+  return (
+    <AppShell variant="app" mobileTitle="Describe image">
+      <div className="space-y-5">
+        <div>
+          <h1 className="text-2xl font-bold text-base-content">Describe image</h1>
+          <p className="mt-1 text-sm text-base-content/60">
+            Get a description of an image and extract visible text.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <section className="card space-y-4 rounded-2xl border border-base-300 bg-base-100 p-5">
+            <h2 className="text-base font-bold text-base-content">Image</h2>
+
+            <div
+              role="button"
+              tabIndex={0}
+              aria-label="Drop an image here or choose an image"
+              onClick={() => fileInputRef.current?.click()}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  fileInputRef.current?.click();
+                }
+              }}
+              onDragOver={(event) => {
+                event.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={(event) => {
+                event.preventDefault();
+                setIsDragging(false);
+                selectImage(event.dataTransfer.files[0]);
+              }}
+              className={`flex min-h-64 cursor-pointer flex-col items-center justify-center overflow-hidden rounded-xl border-2 border-dashed p-4 text-center transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${
+                isDragging
+                  ? 'border-primary bg-secondary'
+                  : 'border-base-300 bg-base-200 hover:border-primary/50'
+              }`}
+            >
+              {previewUrl ? (
+                <img
+                  src={previewUrl}
+                  alt={image?.name || 'Selected image preview'}
+                  className="max-h-60 max-w-full rounded-lg object-contain"
+                />
+              ) : (
+                <>
+                  <span className="text-3xl text-primary" aria-hidden="true">+</span>
+                  <span className="mt-2 font-semibold text-base-content">Drop an image here</span>
+                  <span className="mt-1 text-xs text-base-content/60">PNG, JPEG, WEBP, or GIF</span>
+                </>
+              )}
+            </div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(event) => selectImage(event.target.files?.[0])}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="btn btn-sm w-full rounded-xl border-base-300 bg-base-100 font-medium"
+            >
+              Choose image
+            </button>
+
+            {image && (
+              <div className="flex items-center justify-between gap-3 text-sm">
+                <span className="truncate font-medium text-base-content">{image.name}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImage(null);
+                    setPreviewUrl(null);
+                    setDescribeRequested(false);
+                  }}
+                  className="btn btn-xs bg-base-100 border-base-300 rounded-lg"
+                >
+                  Remove
+                </button>
+              </div>
+            )}
+
+            {error && <p role="alert" className="text-sm text-error">{error}</p>}
+
+            <label className="form-control block">
+              <span className="label-text text-xs font-medium">Focus hint (optional)</span>
+              <input
+                type="text"
+                value={focusHint}
+                onChange={(event) => setFocusHint(event.target.value)}
+                placeholder="What should the description focus on?"
+                className="input input-bordered mt-1 w-full rounded-xl border-base-300 bg-base-100"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center gap-2 text-sm text-base-content">
+              <input
+                type="checkbox"
+                checked={saveToConversation}
+                onChange={(event) => setSaveToConversation(event.target.checked)}
+                className="checkbox checkbox-sm checkbox-primary"
+              />
+              Save to conversation (optional)
+            </label>
+
+            <button
+              type="button"
+              disabled={!image}
+              onClick={() => setDescribeRequested(true)}
+              className="btn btn-primary w-full rounded-xl font-semibold"
+            >
+              Describe
+            </button>
+            <p className="text-xs text-base-content/50">
+              Image analysis will be enabled when the vision API is connected.
+            </p>
+          </section>
+
+          <section className="card space-y-4 rounded-2xl border border-base-300 bg-base-100 p-5">
+            <h2 className="text-base font-bold text-base-content">Result</h2>
+
+            {describeRequested && (
+              <div role="status" className="alert border border-info/20 bg-info/10 text-sm text-base-content">
+                The image is ready. Connect the vision API to generate its report.
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <h3 className="text-sm font-semibold text-base-content">Description</h3>
+              <div className="min-h-24 rounded-xl border border-base-300 bg-base-200 p-3 text-sm text-base-content/50">
+                {describeRequested ? 'Description will appear here.' : 'No description yet.'}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <h3 className="text-sm font-semibold text-base-content">Text found in the image</h3>
+              <div className="min-h-20 whitespace-pre-wrap rounded-xl border border-base-300 bg-base-200 p-3 text-sm text-base-content/50">
+                {describeRequested ? 'Extracted text will appear here.' : 'No text extracted yet.'}
+              </div>
+            </div>
+
+            <p className="text-xs text-base-content/60">
+              Indexed in memory for this session: {describeRequested ? '[session id]' : '-'}
+              {saveToConversation && ' | Save to conversation selected'}
+            </p>
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled
+                className="btn btn-sm rounded-xl border-base-300 bg-base-100 font-medium"
+              >
+                Copy text
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/chat')}
+                className="btn btn-sm rounded-xl border-base-300 bg-base-100 font-medium"
+              >
+                Use in chat
+              </button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </AppShell>
+  );
+}
+
+export default DescribeImage;

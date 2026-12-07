@@ -1,0 +1,60 @@
+@import "tailwindcss";
+@plugin "daisyui";
+@plugin "daisyui/theme" {
+  name: "maestrai";
+  default: true;
+  prefersdark: false;
+  color-scheme: "light";
+  --color-base-100: #ffffff;
+  --color-base-200: #faf8f5;
+  --color-base-300: #e7e2dc;
+  --color-base-content: #1c1917;
+  --color-primary: #ae461c;
+  --color-primary-content: #ffffff;
+  --color-secondary: #faede6;
+  --color-secondary-content: #ae461c;
+  --color-accent: #ae461c;
+  --color-accent-content: #ffffff;
+  --color-neutral: #292524;
+  --color-neutral-content: #faf8f5;
+  --color-info: #0284c7;
+  --color-info-content: #ffffff;
+  --color-success: #166534;
+  --color-success-content: #dcfce7;
+  --color-warning: #92400e;
+  --color-warning-content: #fef3c7;
+  --color-error: #b91c1c;
+  --color-error-content: #fee2e2;
+  --radius-selector: 0.625rem;
+  --radius-field: 0.625rem;
+  --radius-box: 0.875rem;
+}
+
+::selection {
+  color: var(--color-base-content);
+  background-color: var(--color-secondary);
+}
+
+:root[data-theme="maestrai"] :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+  textarea,
+  select,
+  option
+) {
+  color: var(--color-base-content);
+}
+
+:root[data-theme="maestrai"] input::placeholder,
+:root[data-theme="maestrai"] textarea::placeholder {
+  color: #78716c;
+  opacity: 1;
+}
+
+:root[data-theme="maestrai"] option {
+  background-color: var(--color-base-100);
+}
+
+:root[data-theme="maestrai"] option:checked {
+  color: var(--color-base-content);
+  background-color: var(--color-secondary);
+}

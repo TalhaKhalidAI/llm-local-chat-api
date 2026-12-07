@@ -44,3 +44,7 @@ keys
 uv.lock
 .env**
 chroma_db**
+Frontend/Maestrai/node_modules**
+Frontend/Maestrai/pnpm-lock.yaml
+Frontend/Maestrai/pnpm-workspace.yaml
+Frontend/Maestrai/package-lock.json

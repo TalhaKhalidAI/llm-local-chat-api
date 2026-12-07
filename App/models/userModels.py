@@ -1,6 +1,8 @@
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from typing import Optional
+from typing import Any, Dict, List, Optional
 from enum import Enum
+
+from App.models.Permissions import split_permissions_blob
 
 
 class UserRole(str, Enum):
@@ -75,11 +77,30 @@ class UserData(BaseModel):
     email: str
     full_name: Optional[str] = None
     user_role: str = "user"
+    is_admin: bool = False
     is_active: bool = True
     disabled: bool = False
-    
+    permissions: Dict[str, bool] = Field(default_factory=dict)
+    mfa_enabled: bool = False
+    mfa_method: Optional[str] = None
+
+    @field_validator("permissions", mode="before")
+    @classmethod
+    def sanitize_permissions(cls, v: Any) -> Dict[str, bool]:
+        clean_perms, _ = split_permissions_blob(v)
+        return clean_perms
+
     class Config:
         from_attributes = True
+
+
+class UserPermissionsResponse(BaseModel):
+    """Current user's effective permission payload"""
+    user_id: int
+    role: str
+    is_admin: bool = False
+    permissions: Dict[str, bool] = Field(default_factory=dict)
+    referred_account_ids: List[int] = Field(default_factory=list)
 
 
 class UserUpdateRequest(BaseModel):
