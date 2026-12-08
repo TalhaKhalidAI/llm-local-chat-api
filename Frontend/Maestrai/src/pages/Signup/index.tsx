@@ -18,6 +18,7 @@ function Signup() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [verifyCode, setVerifyCode] = useState('');
   const [verificationEmail, setVerificationEmail] = useState<string | null>(null);
+  const [signupWarning, setSignupWarning] = useState('');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
   const clearFieldError = (field: string) => {
@@ -30,6 +31,10 @@ function Signup() {
     if (result.requiresEmailVerification) {
       setVerifyCode('');
       setVerificationEmail(result.email);
+      return;
+    }
+    if (result.emailVerificationError) {
+      setSignupWarning(`Account created, but email verification could not start: ${result.emailVerificationError}`);
       return;
     }
     navigate('/login');
@@ -66,6 +71,7 @@ function Signup() {
 
     setFieldErrors({});
     setVerificationEmail(null);
+    setSignupWarning('');
     signupMutation.mutate(validation.data);
   };
 
@@ -196,6 +202,12 @@ function Signup() {
           {Boolean(activeError) && (
             <div role="alert" className="alert alert-error rounded-xl py-2.5 px-3 text-xs">
               <span>{getReadableError(activeError, 'Sign up failed. Please check your details.')}</span>
+            </div>
+          )}
+          {signupWarning && (
+            <div role="alert" className="alert alert-warning rounded-xl py-2.5 px-3 text-xs">
+              <span>{signupWarning}</span>
+              <button type="button" className="btn btn-xs" onClick={() => navigate('/login')}>Continue to login</button>
             </div>
           )}
         </form>

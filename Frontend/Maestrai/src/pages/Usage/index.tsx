@@ -1,13 +1,19 @@
 import { useState } from 'react';
 import { DataGridTable, type DataGridColumn } from '../../components/DataGridTable';
 import { AppShell } from '../../components/MaestraiBrand';
-import { SAMPLE_USAGE_ROWS } from './query';
+import { usageEntryToRow, useUsageQuery } from './query';
 import type { UsageEntryRow } from './types';
 
 function Usage() {
   const [modelFilter, setModelFilter] = useState('all');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
+  const usageQuery = useUsageQuery({
+    model: modelFilter === 'all' ? undefined : modelFilter,
+    startAt: fromDate ? new Date(`${fromDate}T00:00:00`).toISOString() : undefined,
+    endAt: toDate ? new Date(`${toDate}T23:59:59.999`).toISOString() : undefined,
+  });
+  const rows = (usageQuery.data?.list.entries ?? []).map(usageEntryToRow);
 
   const columns: DataGridColumn<UsageEntryRow>[] = [
     { key: 'when', label: 'When', render: (v) => <span className="font-semibold">{v}</span> },
@@ -50,23 +56,37 @@ function Usage() {
 
         {/* 4 Summary Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          {['Requests', 'Prompt', 'Completion', 'Total'].map((label) => (
+          {[
+            ['Requests', usageQuery.data?.summary.total_requests],
+            ['Prompt', usageQuery.data?.summary.prompt_tokens],
+            ['Completion', usageQuery.data?.summary.completion_tokens],
+            ['Total', usageQuery.data?.summary.total_tokens],
+          ].map(([label, value]) => (
             <div key={label} className="card bg-base-100 border border-base-300 rounded-2xl p-4 space-y-1">
               <div className="text-xs text-base-content/60">{label}</div>
-              <div className="text-2xl font-bold text-base-content">[N]</div>
+              <div className="text-2xl font-bold text-base-content">{value ?? '—'}</div>
             </div>
           ))}
         </div>
 
+        {usageQuery.isLoading && <p role="status" className="text-sm text-base-content/60">Loading usage…</p>}
+        {usageQuery.isError && (
+          <p role="alert" className="alert alert-error text-sm">
+            {usageQuery.error instanceof Error ? usageQuery.error.message : 'Could not load usage.'}
+          </p>
+        )}
         <DataGridTable
           columns={columns}
-          data={SAMPLE_USAGE_ROWS}
+          data={rows}
           rowKey="id"
           defaultSortKey="when"
           defaultSortDirection="desc"
           defaultGroupBy={['model']}
           searchPlaceholder="Search entries"
         />
+        {!usageQuery.isLoading && !usageQuery.isError && rows.length === 0 && (
+          <p className="text-sm text-base-content/60">No usage entries match these filters.</p>
+        )}
       </div>
     </AppShell>
   );

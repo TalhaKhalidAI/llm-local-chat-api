@@ -18,6 +18,40 @@ export const loginFormSchema = z.object({
     }),
 });
 
+export const loginApiResponseSchema = z.object({
+  access_token: z.string().min(1),
+  refresh_token: z.string().nullable().optional(),
+  expires_in: z.number().optional(),
+  token_type: z.string().default('bearer'),
+  user: z.object({
+    id: z.number(),
+    username: z.string(),
+    email: z.string(),
+    full_name: z.string().nullable().default(null),
+    user_role: z.string(),
+    is_admin: z.boolean().optional(),
+    is_active: z.boolean().default(true),
+    disabled: z.boolean().default(false),
+    permissions: z.record(z.string(), z.boolean()).optional(),
+    referred_account_ids: z.array(z.number()).optional(),
+    mfa_enabled: z.boolean().optional(),
+    mfa_method: z.string().nullable().optional(),
+  }),
+});
+
+export const userPermissionsApiSchema = z.object({
+  user_id: z.number(),
+  role: z.string(),
+  is_admin: z.boolean(),
+  permissions: z.record(z.string(), z.boolean()),
+  referred_account_ids: z.array(z.number()),
+});
+
+export const mfaStatusApiSchema = z.object({
+  mfa_enabled: z.boolean(),
+  mfa_method: z.string().nullable(),
+});
+
 export type LoginFormValues = z.infer<typeof loginFormSchema>;
 
 export interface LoginRequestPayload {

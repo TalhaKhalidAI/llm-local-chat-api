@@ -2,12 +2,14 @@ import { useMutation } from '@tanstack/react-query';
 import { http } from '../../api/http/https';
 import {
   signupFormSchema,
-  type SignupApiResponse,
+  signupResponseSchema,
+  otpSendResponseSchema,
   type SignupFormValues,
   type SignupRequestPayload,
   type SignupResult,
   type VerifyEmailOtpPayload,
 } from './schema';
+import { getReadableError } from '../Login/query';
 
 const SIGNUP_ENDPOINT = '/app/v1/users/signup';
 const SEND_EMAIL_OTP_ENDPOINT = '/app/v1/email_otp/send';
@@ -27,24 +29,23 @@ async function registerUser(values: SignupFormValues): Promise<SignupResult> {
     full_name: parsed.fullName ? parsed.fullName : null,
   };
 
-  const user = await http.post<SignupApiResponse>(SIGNUP_ENDPOINT, payload);
+  const signupResponse = signupResponseSchema.parse(await http.post<unknown>(SIGNUP_ENDPOINT, payload));
 
-  let requiresEmailVerification = false;
+  let emailVerificationError: string | undefined;
   try {
-    await http.post(SEND_EMAIL_OTP_ENDPOINT, {
-      email: user.email,
+    otpSendResponseSchema.parse(await http.post<unknown>(SEND_EMAIL_OTP_ENDPOINT, {
+      email: signupResponse.user.email,
       purpose: 'verification',
-    });
-    requiresEmailVerification = true;
-  } catch {
-    // Email service disabled (503) or OTP not required
-    requiresEmailVerification = false;
+    }));
+  } catch (error) {
+    emailVerificationError = getReadableError(error, 'Account created, but the verification email could not be sent.');
   }
 
   return {
-    user,
-    email: user.email,
-    requiresEmailVerification,
+    user: signupResponse.user,
+    email: signupResponse.user.email,
+    requiresEmailVerification: !emailVerificationError,
+    ...(emailVerificationError ? { emailVerificationError } : {}),
   };
 }
 

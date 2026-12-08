@@ -5,7 +5,7 @@ import { validateUrl } from "./schema"
 import { axiosConfig } from "./config"
 import { ToastMsgs } from "../toastUtils"
 import { useAuthStore } from "../../store/authStore"
-import { getErrorMessage, extractFieldErrors } from "./errorHandler" // ✅ Import the functions
+import { getErrorMessage } from "./errorHandler"
 
 // Extend Axios types
 declare module 'axios' {
@@ -117,13 +117,17 @@ axiosInstance.interceptors.response.use(
     // 1️⃣ NETWORK ERROR
     // ============================================
     if (!error.response) {
+      const isTimeout = error.code === 'ECONNABORTED' || error.message?.includes('timeout')
+      const networkMessage = isTimeout
+        ? 'Request timed out. The model may need more time to respond.'
+        : 'Network error. Please check your connection.'
       if (!originalRequest?.skipToast) {
-        ToastMsgs.error('Network error. Please check your connection.')
+        ToastMsgs.error(networkMessage)
       }
       return Promise.reject({
         status: 0,
-        message: 'Network error. Please check your connection.',
-        code: 'NETWORK_ERROR'
+        message: networkMessage,
+        code: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR'
       })
     }
 

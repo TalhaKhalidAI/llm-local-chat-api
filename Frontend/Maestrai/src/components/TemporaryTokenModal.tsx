@@ -3,13 +3,20 @@ import { useState } from 'react';
 interface TemporaryTokenModalProps {
   open: boolean;
   username: string;
+  onCreate: (minutes: number) => Promise<{
+    temp_token: string;
+    expires_in_minutes: number;
+  }>;
   onClose: () => void;
 }
 
-export function TemporaryTokenModal({ open, username, onClose }: TemporaryTokenModalProps) {
+export function TemporaryTokenModal({ open, username, onCreate, onClose }: TemporaryTokenModalProps) {
   const [validMinutes, setValidMinutes] = useState('10');
-  const [emailCode, setEmailCode] = useState('');
   const [notice, setNotice] = useState('');
+  const [token, setToken] = useState('');
+  const [expiresInMinutes, setExpiresInMinutes] = useState<number | null>(null);
+  const [isCreating, setIsCreating] = useState(false);
+  const [error, setError] = useState('');
 
   if (!open) return null;
 
@@ -44,35 +51,32 @@ export function TemporaryTokenModal({ open, username, onClose }: TemporaryTokenM
             />
           </label>
 
-          <label className="form-control block">
-            <span className="label-text text-xs font-medium">Code from your email</span>
-            <input
-              type="text"
-              inputMode="numeric"
-              maxLength={6}
-              value={emailCode}
-              onChange={(event) => setEmailCode(event.target.value)}
-              className="input input-bordered mt-1 w-full rounded-xl border-base-300 bg-base-100 font-mono"
-            />
-          </label>
-
           <div className="flex flex-wrap justify-end gap-2">
             <button
               type="button"
-              onClick={() => setNotice('Email code delivery will be available after API integration.')}
-              className="btn btn-sm rounded-xl border-base-300 bg-base-100"
-            >
-              Send code
-            </button>
-            <button
-              type="button"
-              onClick={() => setNotice('Token creation will be available after API integration.')}
+              disabled={isCreating || Number(validMinutes) < 1 || Number(validMinutes) > 60}
+              onClick={async () => {
+                setError('');
+                setNotice('');
+                setIsCreating(true);
+                try {
+                  const result = await onCreate(Number(validMinutes));
+                  setToken(result.temp_token);
+                  setExpiresInMinutes(result.expires_in_minutes);
+                  setNotice('Temporary token created.');
+                } catch (createError) {
+                  setError(createError instanceof Error ? createError.message : 'Could not create token.');
+                } finally {
+                  setIsCreating(false);
+                }
+              }}
               className="btn btn-sm rounded-xl bg-primary font-semibold text-primary-content"
             >
-              Create token
+              {isCreating ? 'Creating…' : 'Create token'}
             </button>
           </div>
 
+          {error && <p role="alert" className="text-sm text-error">{error}</p>}
           {notice && (
             <p role="status" className="rounded-xl bg-secondary p-3 text-sm text-base-content">
               {notice}
@@ -81,11 +85,21 @@ export function TemporaryTokenModal({ open, username, onClose }: TemporaryTokenM
 
           <div className="rounded-xl border border-base-300 bg-base-200 p-3">
             <div className="text-xs font-semibold uppercase tracking-wide text-base-content/60">Token</div>
-            <p className="mt-1 font-mono text-sm text-base-content/50">[token]</p>
-            <p className="mt-1 text-xs text-base-content/50">Expires [time]</p>
+            <p className="mt-1 break-all font-mono text-sm text-base-content">{token || 'No token created yet.'}</p>
+            {expiresInMinutes !== null && (
+              <p className="mt-1 text-xs text-base-content/50">Expires in {expiresInMinutes} minutes.</p>
+            )}
             <button
               type="button"
-              disabled
+              disabled={!token}
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(token);
+                  setNotice('Token copied.');
+                } catch (copyError) {
+                  setError(copyError instanceof Error ? copyError.message : 'Could not copy token.');
+                }
+              }}
               className="btn btn-xs mt-3 rounded-lg border-base-300 bg-base-100"
             >
               Copy token

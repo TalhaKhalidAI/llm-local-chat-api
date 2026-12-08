@@ -2,7 +2,7 @@ export type ComposerMode = 'chat' | 'file' | 'code';
 
 export interface SourceItem {
   index: number;
-  type: 'web' | 'document';
+  type: 'web' | 'document' | 'image' | 'code';
   title: string;
   subtitle: string;
 }
@@ -15,6 +15,8 @@ export interface ChatMessageItem {
   stepsLabel?: string;
   versionIndex?: number;
   versionTotal?: number;
+  userFeedback?: number | null;
+  parentMessageId?: string | null;
 }
 
 export interface ConversationSummary {
@@ -22,6 +24,7 @@ export interface ConversationSummary {
   title: string;
   pinned?: boolean;
   project?: string;
+  archived?: boolean;
 }
 
 export interface AdvancedSettingsState {

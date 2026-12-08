@@ -50,6 +50,10 @@ class ChatRequest(BaseModel):
         default=None,
         description="Optional parent Message UUID for branching (auto-chains latest message when omitted)",
     )
+    parent_message_id_explicit: bool = Field(
+        default=False,
+        description="When true, preserve a null parent to create a branch from the conversation root",
+    )
 
     @model_validator(mode="before")
     @classmethod

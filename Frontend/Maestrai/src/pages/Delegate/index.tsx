@@ -1,14 +1,31 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { DataGridTable, type DataGridColumn } from '../../components/DataGridTable';
 import { AppShell } from '../../components/MaestraiBrand';
 import { PermissionsModal } from '../../components/PermissionsModal';
-import { SAMPLE_ASSIGNED_ACCOUNTS } from './query';
+import { usePermissions } from '../../store/authStore';
+import {
+  usePermissionCatalogQuery,
+  useSaveUserPermissionsMutation,
+  useUserPermissionsQuery,
+} from '../AdminUsers/query';
+import { useAssignedAccountsQuery } from './query';
 import type { AssignedAccountRow } from './types';
 
 function Delegate() {
   const navigate = useNavigate();
   const [permAccount, setPermAccount] = useState<AssignedAccountRow | null>(null);
+  const { referredAccountIds, hasPermission } = usePermissions();
+  const canViewPermissions =
+    hasPermission('admin.permissions.view') || hasPermission('refer.other_account.update');
+  const canManagePermissions =
+    hasPermission('admin.permissions.manage') || hasPermission('refer.other_account.update');
+  const accountsQuery = useAssignedAccountsQuery(referredAccountIds);
+  const permissionsQuery = useUserPermissionsQuery(permAccount?.userId);
+  const catalogQuery = usePermissionCatalogQuery(Boolean(permAccount));
+  const savePermissions = useSaveUserPermissionsMutation();
+  const accounts = useMemo(() => accountsQuery.data ?? [], [accountsQuery.data]);
+  const availablePermissions = catalogQuery.data?.permissions.map((permission) => permission.value) ?? [];
 
   const columns: DataGridColumn<AssignedAccountRow>[] = [
     {
@@ -18,9 +35,7 @@ function Delegate() {
         <div className="space-y-0.5">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="font-semibold text-base-content">{row.username}</span>
-            <span className="badge badge-xs bg-warning-content text-warning border-0 font-semibold py-2 px-2">
-              {row.assignedBadge}
-            </span>
+            <span className="badge badge-xs bg-warning-content text-warning border-0 font-semibold py-2 px-2">{row.assignedBadge}</span>
           </div>
           <div className="text-xs text-base-content/60">ID: {row.id}</div>
         </div>
@@ -48,23 +63,52 @@ function Delegate() {
           admin.history.view.
         </div>
 
+        {accountsQuery.isLoading && <p role="status" className="text-sm text-base-content/60">Loading assigned accounts…</p>}
+        {accountsQuery.isError && (
+          <p role="alert" className="alert alert-error text-sm">
+            {accountsQuery.error instanceof Error ? accountsQuery.error.message : 'Could not load assigned accounts.'}
+          </p>
+        )}
         <DataGridTable
           columns={columns}
-          data={SAMPLE_ASSIGNED_ACCOUNTS}
+          data={accounts}
           rowKey="id"
           defaultSortKey="username"
           searchPlaceholder="Search accounts"
           actions={[
-            { label: 'Permissions', onClick: (row) => setPermAccount(row) },
-            { label: 'History', onClick: () => navigate('/memory?scope=assigned') },
+            ...(canViewPermissions
+              ? [{ label: 'Permissions', onClick: (row: AssignedAccountRow) => setPermAccount(row) }]
+              : []),
+            ...(hasPermission('admin.history.view')
+              ? [{ label: 'History', onClick: () => navigate('/memory?scope=assigned') }]
+              : []),
           ]}
         />
+        {!accountsQuery.isLoading && !accountsQuery.isError && accounts.length === 0 && (
+          <p className="text-sm text-base-content/60">No assigned accounts.</p>
+        )}
       </div>
 
       <PermissionsModal
         open={Boolean(permAccount)}
-        username={permAccount?.username || '[username]'}
+        username={permAccount?.username || ''}
+        initialPermissions={permissionsQuery.data?.permissions ?? {}}
+        isLoading={permissionsQuery.isLoading || catalogQuery.isLoading}
+        isSaving={savePermissions.isPending}
+        availablePermissions={availablePermissions}
         allowAdminSection={false}
+        allowDelegation={false}
+        readOnly={!canManagePermissions}
+        onSave={async (permissions) => {
+          if (!permAccount) return;
+          const permissionMap = Object.fromEntries(
+            availablePermissions.map((permission) => [permission, Boolean(permissions[permission])]),
+          );
+          await savePermissions.mutateAsync({
+            user_id: permAccount.userId,
+            permissions: permissionMap,
+          });
+        }}
         onClose={() => setPermAccount(null)}
       />
     </AppShell>

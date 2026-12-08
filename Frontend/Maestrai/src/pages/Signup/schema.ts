@@ -1,5 +1,23 @@
 import { z } from 'zod';
 
+export const signupResponseSchema = z.object({
+  message: z.string(),
+  user: z.object({
+    id: z.number(),
+    username: z.string(),
+    email: z.string(),
+    full_name: z.string().nullable().optional(),
+    user_role: z.string(),
+    is_active: z.boolean(),
+    disabled: z.boolean(),
+  }),
+});
+
+export const otpSendResponseSchema = z.object({
+  status: z.string(),
+  message: z.string(),
+});
+
 const SPECIAL_CHARS_REGEX = /[!@#$%^&*()_+\-=[\]{}|;:,.<>?`~]/;
 
 export const signupFormSchema = z
@@ -45,20 +63,26 @@ export interface SignupRequestPayload {
   full_name?: string | null;
 }
 
-export interface SignupApiResponse {
+export interface SignupUserApiResponse {
   id: number;
   username: string;
   email: string;
-  full_name: string | null;
+  full_name?: string | null;
   user_role: string;
   is_active: boolean;
   disabled: boolean;
 }
 
+export interface SignupApiResponse {
+  message: string;
+  user: SignupUserApiResponse;
+}
+
 export interface SignupResult {
-  user: SignupApiResponse;
+  user: SignupUserApiResponse;
   email: string;
   requiresEmailVerification: boolean;
+  emailVerificationError?: string;
 }
 
 export interface VerifyEmailOtpPayload {

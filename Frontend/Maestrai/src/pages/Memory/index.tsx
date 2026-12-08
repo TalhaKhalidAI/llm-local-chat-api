@@ -1,8 +1,14 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { DataGridTable, type DataGridColumn } from '../../components/DataGridTable';
 import { AppShell } from '../../components/MaestraiBrand';
-import { SAMPLE_MEMORY_ROWS } from './query';
+import { hasPermission, useAuthStore } from '../../store/authStore';
+import {
+  memoryEntryToRow,
+  useDeleteCollectionMutation,
+  useDeleteMemoryMutation,
+  useMemoryQueries,
+} from './query';
 import type { MemoryCollection, MemoryEntryRow, MemoryScope } from './types';
 
 const COLLECTION_TABS: { key: MemoryCollection; label: string }[] = [
@@ -24,17 +30,40 @@ function Memory() {
   const [collection, setCollection] = useState<MemoryCollection>('chat_history');
   const [scope, setScope] = useState<MemoryScope>(initialScope);
   const [meaningQuery, setMeaningQuery] = useState('');
-  const [rows, setRows] = useState<MemoryEntryRow[]>(SAMPLE_MEMORY_ROWS);
+  const [submittedQuery, setSubmittedQuery] = useState('');
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleteCollection, setDeleteCollection] = useState<MemoryCollection>('chat_history');
   const [deleteUser, setDeleteUser] = useState('current');
   const [alsoDeleteConversations, setAlsoDeleteConversations] = useState(false);
   const [deletePermanently, setDeletePermanently] = useState(false);
   const [deleteConfirmation, setDeleteConfirmation] = useState('');
+  const user = useAuthStore((state) => state.user);
+  const isAdmin = useAuthStore((state) => state.isAdmin);
+  const referredAccountIds = useAuthStore((state) => state.referredAccountIds);
+  const canViewAssignedHistory = hasPermission('admin.history.view');
+  const memoryUserIds = useMemo(() => {
+    if (scope === 'everyone' && isAdmin) return [null];
+    if (scope === 'assigned' && canViewAssignedHistory) return referredAccountIds;
+    if (scope === 'mine') return [user?.id ?? null];
+    return [];
+  }, [scope, isAdmin, canViewAssignedHistory, referredAccountIds, user?.id]);
+  const memoryQueries = useMemoryQueries({
+    collection,
+    scope,
+    query: submittedQuery,
+    userIds: memoryUserIds,
+  });
+  const deleteMemory = useDeleteMemoryMutation();
+  const deleteCollectionMutation = useDeleteCollectionMutation();
+  const rows: MemoryEntryRow[] = memoryQueries.flatMap((result) =>
+    (result.data ?? []).map((entry) => memoryEntryToRow(entry, collection))
+  );
+  const memoryLoading = memoryQueries.some((result) => result.isLoading);
+  const memoryError = memoryQueries.find((result) => result.isError)?.error;
 
   const openDeleteDialog = () => {
     setDeleteCollection(collection);
-    setDeleteUser(scope === 'everyone' ? 'everyone' : 'current');
+    setDeleteUser('current');
     setAlsoDeleteConversations(false);
     setDeletePermanently(false);
     setDeleteConfirmation('');
@@ -44,10 +73,13 @@ function Memory() {
   const closeDeleteDialog = () => setDeleteDialogOpen(false);
 
   const handleDeleteCollection = () => {
-    setRows((currentRows) =>
-      currentRows.filter((row) => row.collection !== deleteCollection)
-    );
-    closeDeleteDialog();
+    if (!isAdmin || user?.id === undefined) return;
+    deleteCollectionMutation.mutate({
+      collection: deleteCollection,
+      userId: deleteUser === 'current' ? user.id : deleteUser,
+      hardDelete: deletePermanently,
+      includeSql: alsoDeleteConversations,
+    }, { onSuccess: closeDeleteDialog });
   };
 
   const columns: DataGridColumn<MemoryEntryRow>[] = [
@@ -65,7 +97,7 @@ function Memory() {
 
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="inline-flex flex-wrap rounded-xl border border-base-300 bg-base-100 p-0.5">
-              {COLLECTION_TABS.map((t) => (
+              {COLLECTION_TABS.filter((item) => item.key !== 'web_cache' || isAdmin).map((t) => (
                 <button
                   key={t.key}
                   type="button"
@@ -82,7 +114,11 @@ function Memory() {
             </div>
 
             <div className="inline-flex rounded-xl border border-base-300 bg-base-100 p-0.5">
-              {SCOPE_TABS.map((s) => (
+              {SCOPE_TABS.filter((s) => {
+                if (s.key === 'everyone') return isAdmin;
+                if (s.key === 'assigned') return canViewAssignedHistory && referredAccountIds.length > 0;
+                return true;
+              }).map((s) => (
                 <button
                   key={s.key}
                   type="button"
@@ -100,9 +136,10 @@ function Memory() {
             <button
               type="button"
               onClick={openDeleteDialog}
+              disabled={!isAdmin}
               className="btn btn-sm rounded-xl border border-error/40 bg-base-100 font-semibold text-error hover:bg-error/10"
             >
-              Delete whole collection
+              Delete user collection
             </button>
           </div>
 
@@ -114,12 +151,24 @@ function Memory() {
               onChange={(e) => setMeaningQuery(e.target.value)}
               className="input input-bordered bg-base-100 border-base-300 rounded-xl flex-1 text-sm"
             />
-            <button type="button" className="btn btn-primary rounded-xl px-6 font-semibold">
+            <button type="button" onClick={() => setSubmittedQuery(meaningQuery.trim())} className="btn btn-primary rounded-xl px-6 font-semibold">
               Search
             </button>
           </div>
         </div>
 
+        {collection === 'web_cache' && !isAdmin && (
+          <p role="alert" className="alert alert-warning text-sm">The shared web cache is available to the sole administrator only.</p>
+        )}
+        {scope === 'assigned' && memoryUserIds.length === 0 && (
+          <p className="text-sm text-base-content/60">No assigned accounts are available for history viewing.</p>
+        )}
+        {memoryLoading && <p role="status" className="text-sm text-base-content/60">Loading memory…</p>}
+        {memoryError && (
+          <p role="alert" className="alert alert-error text-sm">
+            {memoryError instanceof Error ? memoryError.message : 'Could not load memory.'}
+          </p>
+        )}
         <DataGridTable
           columns={columns}
           data={rows}
@@ -129,15 +178,23 @@ function Memory() {
           defaultGroupBy={['session']}
           showSearch={false}
           actions={[
-            {
-              label: 'Delete',
-              onClick: (row) => setRows((prev) => prev.filter((r) => r.id !== row.id)),
-            },
+            ...(scope !== 'assigned' || isAdmin
+              ? [{
+                  label: 'Delete',
+                  onClick: (row: MemoryEntryRow) => deleteMemory.mutate({
+                    sessionId: row.session,
+                    collection: row.collection,
+                  }),
+                }]
+              : []),
           ]}
         />
+        {!memoryLoading && !memoryError && memoryUserIds.length > 0 && rows.length === 0 && (
+          <p className="text-sm text-base-content/60">No memory entries found.</p>
+        )}
       </div>
 
-      {deleteDialogOpen && (
+      {deleteDialogOpen && isAdmin && (
         <dialog open className="modal modal-open">
           <div className="modal-box max-w-lg rounded-2xl border border-base-300 bg-base-100 p-5 sm:p-6">
             <h2 className="text-lg font-bold text-base-content">Delete history</h2>
@@ -168,7 +225,9 @@ function Memory() {
                   className="select select-bordered mt-1 w-full rounded-xl border-base-300 bg-base-100"
                 >
                   <option value="current">Current user</option>
-                  <option value="everyone">Everyone (administrator only)</option>
+                  {referredAccountIds.map((id) => (
+                    <option key={id} value={String(id)}>Assigned account {id}</option>
+                  ))}
                 </select>
               </label>
 
@@ -214,11 +273,11 @@ function Memory() {
               </button>
               <button
                 type="button"
-                disabled={!deletePermanently || deleteConfirmation !== 'DELETE'}
+                disabled={deleteCollectionMutation.isPending || (deletePermanently && deleteConfirmation !== 'DELETE')}
                 onClick={handleDeleteCollection}
                 className="btn btn-sm rounded-xl border-0 bg-error font-semibold text-error-content hover:bg-error/90"
               >
-                Delete history
+                {deleteCollectionMutation.isPending ? 'Deleting…' : 'Delete history'}
               </button>
             </div>
             <p className="mt-3 text-xs text-base-content/50">

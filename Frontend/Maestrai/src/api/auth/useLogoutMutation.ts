@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import { http } from '../http/https';
 import { useAuthStore } from '../../store/authStore';
+import { ToastMsgs } from '../toastUtils';
 
 export interface LogoutPayload {
   refresh_token?: string | null;
@@ -28,10 +29,16 @@ export function useLogoutMutation() {
       };
       return http.post<LogoutResponse>(LOGOUT_URL, body, { skipToast: true });
     },
-    onSettled: () => {
+    onSuccess: () => {
       clearAuth();
       queryClient.clear();
       navigate('/login', { replace: true });
+    },
+    onError: (error) => {
+      const message = error && typeof error === 'object' && 'message' in error
+        ? String(error.message)
+        : 'Could not log out from this session.';
+      ToastMsgs.error(message);
     },
   });
 }

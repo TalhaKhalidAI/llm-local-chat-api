@@ -1,19 +1,35 @@
-export const SAMPLE_DASHBOARD_DATES = Array.from({ length: 7 }, () => '[date]');
+import { useQuery } from '@tanstack/react-query';
+import { http } from '../../api/http/https';
+import { dashboardSchema } from './schema';
 
-export const SAMPLE_PROMPT_POINTS = [144, 128, 139, 94, 111, 73, 84];
-export const SAMPLE_COMPLETION_POINTS = [178, 169, 174, 147, 159, 136, 143];
-export const SAMPLE_REQUEST_BARS = [82, 108, 66, 124, 99, 58, 91];
+export function useAdminDashboardQuery(range: number, model?: string) {
+  const endDate = new Date();
+  const startDate = new Date(endDate);
+  startDate.setDate(startDate.getDate() - range + 1);
+  const dateParams = {
+    start_at: startDate.toISOString(),
+    end_at: endDate.toISOString(),
+    all_users: true,
+  };
 
-export const SAMPLE_TOP_USERS = [100, 82, 64, 46, 29];
-
-export const SAMPLE_MODEL_SEGMENTS = [
-  { label: '[model]', value: 50, color: '#ae461c' },
-  { label: '[model]', value: 30, color: '#31847d' },
-  { label: '[model]', value: 20, color: '#c58a5b' },
-];
-
-export const SAMPLE_USER_STATUS_SEGMENTS = [
-  { label: 'Active', value: 68, color: '#31847d' },
-  { label: 'Disabled', value: 20, color: '#9a7a43' },
-  { label: 'Deleted', value: 12, color: '#b42318' },
-];
+  return useQuery({
+    queryKey: ['admin-dashboard', range, model ?? 'all'],
+    queryFn: async () => {
+      const [usage, summary, users, deletedUsers, conversations] = await Promise.all([
+        http.get<unknown>('/app/v1/usage/', {
+          params: {
+            ...dateParams,
+            skip: 0,
+            limit: 500,
+            ...(model ? { model } : {}),
+          },
+        }),
+        http.get<unknown>('/app/v1/usage/summary', { params: dateParams }),
+        http.get<unknown>('/app/v1/users/', { params: { skip: 0, limit: 500 } }),
+        http.get<unknown>('/app/v1/users/deleted/list', { params: { skip: 0, limit: 500 } }),
+        http.get<unknown>('/app/v1/conversations/', { params: { all_users: true, skip: 0, limit: 1 } }),
+      ]);
+      return dashboardSchema.parse({ usage, summary, users, deletedUsers, conversations });
+    },
+  });
+}

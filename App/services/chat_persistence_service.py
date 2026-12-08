@@ -202,6 +202,7 @@ class ChatPersistenceService:
         conversation_id: Optional[str] = None,
         session_id: Optional[str] = None,
         parent_message_id: Optional[str] = None,
+        parent_message_id_explicit: bool = False,
     ) -> ChatTurnContext:
         """
         Resolve or auto-create Project + Conversation and persist the user's Message.
@@ -303,7 +304,7 @@ class ChatPersistenceService:
                     f"Parent message '{parsed_parent}' not found in conversation '{conv.id}'"
                 )
             resolved_parent_id = parent_msg.id
-        elif not is_new_conversation:
+        elif not is_new_conversation and not parent_message_id_explicit:
             recent = await self.repo.messages.get_recent_branch_messages(
                 conversation_id=conv.id,
                 user_id=owner_uid,

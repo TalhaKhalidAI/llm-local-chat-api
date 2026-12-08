@@ -7,3 +7,10 @@ export interface UsageEntryRow {
   completion: string;
   requestId: string;
 }
+
+export interface UsageSummary {
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}

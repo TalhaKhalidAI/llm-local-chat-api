@@ -11,20 +11,18 @@ export const queryClient = new QueryClient({
       refetchOnReconnect: false,
       refetchOnWindowFocus: false,
       
-      // ✅ ADD THIS: Handle query errors
-      throwOnError: (error: any) => {
-        if (error?.status !== 401) {
-          ToastMsgs.error(error?.message || 'Failed to load data');
-        }
-        return true;
-      },
+      throwOnError: false,
     },
     mutations: {
       // ✅ ADD THIS: Handle mutation errors
-      onError: (error: any) => {
-        if (error?.status !== 401) {
-          ToastMsgs.error(error?.message || 'Operation failed');
-        }
+      onError: (error: unknown) => {
+        const status = error && typeof error === 'object' && 'status' in error
+          ? error.status
+          : undefined;
+        const message = error && typeof error === 'object' && 'message' in error
+          ? String(error.message)
+          : 'Operation failed';
+        if (typeof status !== 'number') ToastMsgs.error(message);
       },
     },
  

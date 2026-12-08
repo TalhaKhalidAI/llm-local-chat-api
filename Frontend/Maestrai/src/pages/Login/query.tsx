@@ -3,7 +3,9 @@ import { http } from '../../api/http/https';
 import { useAuthStore } from '../../store/authStore';
 import {
   loginFormSchema,
-  type LoginApiResponse,
+  loginApiResponseSchema,
+  mfaStatusApiSchema,
+  userPermissionsApiSchema,
   type LoginFormValues,
   type LoginRequestPayload,
   type LoginSessionResult,
@@ -31,37 +33,28 @@ export function validateLoginForm(values: LoginFormValues) {
 }
 
 async function fetchMfaStatus(token: string): Promise<MfaStatusResponse> {
-  try {
-    return await http.get<MfaStatusResponse>(MFA_STATUS_ENDPOINT, {
+  return mfaStatusApiSchema.parse(await http.get<unknown>(MFA_STATUS_ENDPOINT, {
       headers: {
         Authorization: `Bearer ${token}`,
       },
-    });
-  } catch {
-    return { mfa_enabled: false, mfa_method: null };
-  }
+    }));
 }
 
-export async function fetchMyPermissions(token?: string | null): Promise<UserPermissionsApiResponse | null> {
-  try {
-    return await http.get<UserPermissionsApiResponse>(
-      MY_PERMISSIONS_ENDPOINT,
-      token
-        ? {
-            headers: {
-              Authorization: `Bearer ${token}`,
-            },
-          }
-        : undefined
-    );
-  } catch {
-    return null;
-  }
+export async function fetchMyPermissions(token?: string | null): Promise<UserPermissionsApiResponse> {
+  return userPermissionsApiSchema.parse(await http.get<unknown>(
+    MY_PERMISSIONS_ENDPOINT,
+    token
+      ? {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      : undefined
+  ));
 }
 
 export async function syncUserPermissions(token?: string | null): Promise<void> {
   const data = await fetchMyPermissions(token);
-  if (!data) return;
   useAuthStore
     .getState()
     .setPermissions(
@@ -93,7 +86,7 @@ async function loginWithCookie(values: LoginFormValues): Promise<LoginSessionRes
     password: parsed.password,
   };
 
-  const data = await http.post<LoginApiResponse>(
+  const data = loginApiResponseSchema.parse(await http.post<unknown>(
     LOGIN_ENDPOINT,
     payload,
     {
@@ -101,7 +94,7 @@ async function loginWithCookie(values: LoginFormValues): Promise<LoginSessionRes
         cookie_login: true,
       },
     }
-  );
+  ));
 
   const [mfaStatus, myPerms] = await Promise.all([
     fetchMfaStatus(data.access_token),
@@ -110,14 +103,12 @@ async function loginWithCookie(values: LoginFormValues): Promise<LoginSessionRes
 
   const mfaEnabled = Boolean(mfaStatus.mfa_enabled ?? data.user.mfa_enabled);
   const mfaMethod = mfaStatus.mfa_method ?? data.user.mfa_method ?? null;
-  const permissions = myPerms?.permissions ?? data.user.permissions ?? {};
-  const referredAccountIds = myPerms?.referred_account_ids ?? data.user.referred_account_ids ?? [];
-  const isAdmin = Boolean(
-    myPerms?.is_admin ?? data.user.is_admin ?? data.user.user_role?.toLowerCase() === 'admin'
-  );
+  const permissions = myPerms.permissions;
+  const referredAccountIds = myPerms.referred_account_ids;
+  const isAdmin = myPerms.is_admin;
 
   if (mfaEnabled && mfaMethod === 'email') {
-    await sendLoginOtp(data.access_token).catch(() => {});
+    await sendLoginOtp(data.access_token);
   }
 
   return {

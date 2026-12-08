@@ -1,63 +1,37 @@
-// src/HOCS/withGuest.tsx
-import { type ComponentType, useEffect, useState } from "react";
-import { Navigate } from "react-router-dom";
-import { useAuthStore } from "../store/authStore";
-import { http } from "../api/http/https";
+import { type ComponentType, useEffect } from 'react';
+import { Navigate } from 'react-router-dom';
+import { useAuthSessionQuery } from '../api/auth/query';
+import { useAuthStore } from '../store/authStore';
 
-export const withGuest = <P extends object>(
-  Component: ComponentType<P>
-) => {
+export const withGuest = <P extends object>(Component: ComponentType<P>) => {
   const Wrapper = (props: P) => {
-    const { user, isAuthenticated, setAuth } = useAuthStore();
-    const [loading, setLoading] = useState(true);
+    const { user, isAuthenticated, setUser, setPermissions } = useAuthStore();
+    const sessionQuery = useAuthSessionQuery();
 
     useEffect(() => {
-      const checkSession = async () => {
-        try {
-          // ✅ If user already in store, redirect
-          if (user) {
-            setLoading(false);
-            return;
-          }
-
-          // ✅ Check if cookie exists
-          const response = await http.get<any>('/users/users_config/me');
-          
-          if (!response || !response.id) {
-            throw new Error("Invalid session");
-          }
-
-          setAuth({
-            id: response.id,
-            email: response.email || '',
-            name: response.name,
-            // Normalize: API returns user_role, authStore expects role
-            role: response.user_role || response.role || '',
-            permissions: response.permissions
-          });
-        } catch {
-          // Not logged in, stay on page
-        } finally {
-          setLoading(false);
-        }
-      };
-
-      checkSession();
-    }, []);
-
-    if (loading) {
-      return (
-        <div className="min-h-screen flex items-center justify-center">
-          <div className="animate-spin w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full" />
-        </div>
+      if (!sessionQuery.data) return;
+      const { profile, permissions } = sessionQuery.data;
+      setUser({
+        ...profile,
+        name: profile.full_name || profile.username,
+        role: permissions.role,
+        user_role: permissions.role,
+        is_admin: permissions.is_admin,
+        permissions: permissions.permissions,
+        referred_account_ids: permissions.referred_account_ids,
+      });
+      setPermissions(
+        permissions.permissions,
+        permissions.referred_account_ids,
+        permissions.is_admin,
+        permissions.role,
       );
-    }
+    }, [sessionQuery.data, setPermissions, setUser]);
 
-    // ✅ If authenticated, redirect to dashboard
-    if (isAuthenticated || user) {
-      return <Navigate to="/calculator/dashboard" replace />;
+    if (sessionQuery.isLoading && !user) {
+      return <div className="min-h-screen flex items-center justify-center">Checking session…</div>;
     }
-
+    if (isAuthenticated || user) return <Navigate to="/chat" replace />;
     return <Component {...props} />;
   };
 

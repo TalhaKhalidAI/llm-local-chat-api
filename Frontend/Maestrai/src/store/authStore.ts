@@ -158,6 +158,8 @@ export const useAuthStore = create<AuthState>()(
                         user: state.user
                             ? {
                                   ...state.user,
+                                  role: nextRole,
+                                  user_role: nextRole,
                                   is_admin: nextIsAdmin,
                                   permissions: nextPermissions,
                                   referred_account_ids: nextReferred,

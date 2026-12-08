@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AppShell } from '../../components/MaestraiBrand';
+import { useDescribeImageMutation } from './query';
+import type { ImageDescriptionApi } from './schema';
 
 function DescribeImage() {
   const navigate = useNavigate();
@@ -11,7 +13,8 @@ function DescribeImage() {
   const [saveToConversation, setSaveToConversation] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [error, setError] = useState('');
-  const [describeRequested, setDescribeRequested] = useState(false);
+  const [result, setResult] = useState<{ description: ImageDescriptionApi; conversationId: string | null } | null>(null);
+  const describeMutation = useDescribeImageMutation();
 
   useEffect(() => {
     if (previewUrl) return () => URL.revokeObjectURL(previewUrl);
@@ -27,7 +30,7 @@ function DescribeImage() {
     setImage(file);
     setPreviewUrl(URL.createObjectURL(file));
     setError('');
-    setDescribeRequested(false);
+    setResult(null);
   };
 
   return (
@@ -108,7 +111,7 @@ function DescribeImage() {
                   onClick={() => {
                     setImage(null);
                     setPreviewUrl(null);
-                    setDescribeRequested(false);
+                    setResult(null);
                   }}
                   className="btn btn-xs bg-base-100 border-base-300 rounded-lg"
                 >
@@ -142,56 +145,74 @@ function DescribeImage() {
 
             <button
               type="button"
-              disabled={!image}
-              onClick={() => setDescribeRequested(true)}
+              disabled={!image || describeMutation.isPending}
+              onClick={async () => {
+                if (!image) return;
+                setError('');
+                setResult(null);
+                try {
+                  setResult(await describeMutation.mutateAsync({
+                    image,
+                    prompt: focusHint,
+                    saveToConversation,
+                  }));
+                } catch (requestError) {
+                  setError(requestError instanceof Error ? requestError.message : 'Could not describe this image.');
+                }
+              }}
               className="btn btn-primary w-full rounded-xl font-semibold"
             >
-              Describe
+              {describeMutation.isPending ? 'Analyzing…' : 'Describe'}
             </button>
-            <p className="text-xs text-base-content/50">
-              Image analysis will be enabled when the vision API is connected.
-            </p>
           </section>
 
           <section className="card space-y-4 rounded-2xl border border-base-300 bg-base-100 p-5">
             <h2 className="text-base font-bold text-base-content">Result</h2>
 
-            {describeRequested && (
+            {result && (
               <div role="status" className="alert border border-info/20 bg-info/10 text-sm text-base-content">
-                The image is ready. Connect the vision API to generate its report.
+                Analysis completed in {result.description.metrics_ms.vision_ms} ms.
               </div>
             )}
 
             <div className="space-y-2">
               <h3 className="text-sm font-semibold text-base-content">Description</h3>
               <div className="min-h-24 rounded-xl border border-base-300 bg-base-200 p-3 text-sm text-base-content/50">
-                {describeRequested ? 'Description will appear here.' : 'No description yet.'}
+                {result?.description.vision_report.subjects_and_details || result?.description.vision_report.summary || 'No description yet.'}
               </div>
             </div>
 
             <div className="space-y-2">
               <h3 className="text-sm font-semibold text-base-content">Text found in the image</h3>
               <div className="min-h-20 whitespace-pre-wrap rounded-xl border border-base-300 bg-base-200 p-3 text-sm text-base-content/50">
-                {describeRequested ? 'Extracted text will appear here.' : 'No text extracted yet.'}
+                {result?.description.vision_report.visible_text || 'No text extracted.'}
               </div>
             </div>
 
             <p className="text-xs text-base-content/60">
-              Indexed in memory for this session: {describeRequested ? '[session id]' : '-'}
-              {saveToConversation && ' | Save to conversation selected'}
+              Indexed in memory for this session: {result?.description.session_id ?? '-'}
+              {result?.conversationId && ` | Saved to conversation ${result.conversationId}`}
             </p>
 
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                disabled
+                disabled={!result}
+                onClick={async () => {
+                  if (!result) return;
+                  try {
+                    await navigator.clipboard.writeText(result.description.vision_report.visible_text);
+                  } catch (copyError) {
+                    setError(copyError instanceof Error ? copyError.message : 'Could not copy extracted text.');
+                  }
+                }}
                 className="btn btn-sm rounded-xl border-base-300 bg-base-100 font-medium"
               >
                 Copy text
               </button>
               <button
                 type="button"
-                onClick={() => navigate('/chat')}
+                onClick={() => navigate(result?.conversationId ? `/chat?conversation_id=${result.conversationId}` : '/chat')}
                 className="btn btn-sm rounded-xl border-base-300 bg-base-100 font-medium"
               >
                 Use in chat

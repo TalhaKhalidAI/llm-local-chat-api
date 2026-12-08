@@ -1,39 +1,13 @@
-import type { AgentStepRow, SourceDetailRow } from './types';
+import { useQuery } from '@tanstack/react-query';
+import { http } from '../../api/http/https';
+import { messageDetailsSchema } from './schema';
 
-export const SAMPLE_AGENT_STEPS: AgentStepRow[] = [
-  {
-    id: 'step-1',
-    step: 1,
-    tool: 'web_search',
-    status: 'SUCCESS',
-    duration: '[N] ms',
-    argumentsText: '{ query: [text] }',
-    observationText: '[result text]',
-  },
-  {
-    id: 'step-2',
-    step: 2,
-    tool: 'db_lookup',
-    status: 'SUCCESS',
-    duration: '[N] ms',
-    argumentsText: '{ query: [text] }',
-    observationText: '[result text]',
-  },
-];
-
-export const SAMPLE_SOURCES: SourceDetailRow[] = [
-  {
-    id: 'src-1',
-    num: 1,
-    type: 'web',
-    title: '[title]',
-    urlOrPath: '[url]',
-  },
-  {
-    id: 'src-2',
-    num: 2,
-    type: 'document',
-    title: '[title]',
-    urlOrPath: '[path]',
-  },
-];
+export function useMessageDetailsQuery(messageId?: string) {
+  return useQuery({
+    queryKey: ['message-details', messageId],
+    enabled: Boolean(messageId),
+    queryFn: async () => messageDetailsSchema.parse(
+      await http.get<unknown>(`/app/v1/messages/${messageId}`),
+    ),
+  });
+}

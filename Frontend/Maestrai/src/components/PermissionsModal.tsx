@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 export const OWN_ACCOUNT_PERMISSIONS = [
   'user.view.self',
@@ -24,6 +24,8 @@ export const ADMIN_PERMISSIONS = [
   'admin.system.kill_switch',
   'admin.models.view',
   'admin.models.load',
+  'admin.models.unload',
+  'admin.history.view',
 ] as const;
 
 interface PermissionsModalProps {
@@ -31,9 +33,14 @@ interface PermissionsModalProps {
   username: string;
   initialPermissions?: Record<string, boolean>;
   initialAssignedAccounts?: string[];
+  availablePermissions?: string[];
   allowAdminSection?: boolean;
+  allowDelegation?: boolean;
+  readOnly?: boolean;
+  isLoading?: boolean;
+  isSaving?: boolean;
   onClose: () => void;
-  onSave?: (permissions: Record<string, boolean>, assignedAccounts: string[]) => void;
+  onSave?: (permissions: Record<string, boolean>, assignedAccounts: string[]) => Promise<void> | void;
 }
 
 /**
@@ -42,19 +49,30 @@ interface PermissionsModalProps {
 export function PermissionsModal({
   open,
   username,
-  initialPermissions = {
-    'user.view.self': true,
-    'user.update.self': true,
-    'admin.users.promote': true,
-  },
-  initialAssignedAccounts = ['User 3', 'User 4'],
+  initialPermissions = {},
+  initialAssignedAccounts = [],
+  availablePermissions,
   allowAdminSection = true,
+  allowDelegation = true,
+  readOnly = false,
+  isLoading = false,
+  isSaving = false,
   onClose,
   onSave,
 }: PermissionsModalProps) {
   const [perms, setPerms] = useState<Record<string, boolean>>(initialPermissions);
   const [assignedAccounts, setAssignedAccounts] = useState<string[]>(initialAssignedAccounts);
   const [newAccount, setNewAccount] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const permissionsKey = JSON.stringify(initialPermissions);
+  const assignedAccountsKey = JSON.stringify(initialAssignedAccounts);
+
+  useEffect(() => {
+    if (!open) return;
+    setPerms(initialPermissions);
+    setAssignedAccounts(initialAssignedAccounts);
+    setSaveError('');
+  }, [open, username, permissionsKey, assignedAccountsKey]);
 
   if (!open) return null;
 
@@ -75,14 +93,30 @@ export function PermissionsModal({
     setAssignedAccounts([]);
   };
 
+  const handleSave = async () => {
+    setSaveError('');
+    try {
+      await onSave?.(perms, assignedAccounts);
+      onClose();
+    } catch (error) {
+      const message = error && typeof error === 'object' && 'message' in error
+        ? String(error.message)
+        : 'Could not save permissions.';
+      setSaveError(message);
+    }
+  };
+
   const ownList = (
     <div className="space-y-2.5">
-      {OWN_ACCOUNT_PERMISSIONS.map((perm) => (
+      {(availablePermissions?.filter((permission) =>
+        !permission.startsWith('admin.') && permission !== 'refer.other_account.update'
+      ) ?? OWN_ACCOUNT_PERMISSIONS).map((perm) => (
         <label key={perm} className="flex items-center gap-3 cursor-pointer text-sm">
           <input
             type="checkbox"
             className="checkbox checkbox-sm checkbox-info rounded"
             checked={Boolean(perms[perm])}
+            disabled={readOnly}
             onChange={() => togglePerm(perm)}
           />
           <span className="text-base-content">{perm}</span>
@@ -98,6 +132,7 @@ export function PermissionsModal({
           type="checkbox"
           className="checkbox checkbox-sm checkbox-info rounded"
           checked={Boolean(perms['refer.other_account.update'])}
+          disabled={readOnly}
           onChange={() => togglePerm('refer.other_account.update')}
         />
         <span>refer.other_account.update</span>
@@ -114,6 +149,7 @@ export function PermissionsModal({
               {acc}
               <button
                 type="button"
+                disabled={readOnly}
                 className="hover:opacity-70"
                 onClick={() => setAssignedAccounts((prev) => prev.filter((a) => a !== acc))}
               >
@@ -128,6 +164,7 @@ export function PermissionsModal({
         <input
           type="text"
           value={newAccount}
+          disabled={readOnly}
           onChange={(e) => setNewAccount(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
@@ -138,7 +175,7 @@ export function PermissionsModal({
           placeholder="Add account"
           className="input input-sm input-bordered bg-base-100 border-base-300 rounded-xl w-full"
         />
-        {newAccount.trim() && (
+        {!readOnly && newAccount.trim() && (
           <button
             type="button"
             onClick={handleAddAccount}
@@ -153,12 +190,13 @@ export function PermissionsModal({
 
   const adminList = (
     <div className="space-y-2.5">
-      {ADMIN_PERMISSIONS.map((perm) => (
+      {(availablePermissions?.filter((permission) => permission.startsWith('admin.')) ?? ADMIN_PERMISSIONS).map((perm) => (
         <label key={perm} className="flex items-center gap-3 cursor-pointer text-sm">
           <input
             type="checkbox"
             className="checkbox checkbox-sm checkbox-info rounded"
             checked={Boolean(perms[perm])}
+            disabled={readOnly}
             onChange={() => togglePerm(perm)}
           />
           <span className="text-base-content">{perm}</span>
@@ -194,12 +232,12 @@ export function PermissionsModal({
               {ownList}
             </div>
 
-            <div className="card bg-base-100 border border-base-300 p-4 space-y-3">
+            {allowDelegation && <div className="card bg-base-100 border border-base-300 p-4 space-y-3">
               <div className="text-xs font-semibold uppercase tracking-wider text-base-content/60">
                 Delegation
               </div>
               {delegationBlock}
-            </div>
+            </div>}
           </div>
 
           {allowAdminSection && (
@@ -231,11 +269,12 @@ export function PermissionsModal({
             </div>
             {ownList}
           </div>
-          <div className="collapse collapse-arrow bg-base-100 border border-base-300 rounded-xl">
+
+          {allowDelegation && <div className="collapse collapse-arrow bg-base-100 border border-base-300 rounded-xl">
             <input type="checkbox" />
             <div className="collapse-title font-semibold text-sm">Delegation</div>
             <div className="collapse-content">{delegationBlock}</div>
-          </div>
+          </div>}
           {allowAdminSection && (
             <div className="collapse collapse-arrow bg-base-100 border border-base-300 rounded-xl">
               <input type="checkbox" />
@@ -246,13 +285,13 @@ export function PermissionsModal({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-4 border-t border-base-300/70">
-          <button
+          {!readOnly && <button
             type="button"
             onClick={handleRemoveAll}
             className="btn btn-sm bg-base-100 border-primary/40 text-primary hover:bg-secondary rounded-xl font-medium"
           >
             Remove all
-          </button>
+          </button>}
 
           <div className="flex items-center gap-2">
             <button
@@ -262,17 +301,16 @@ export function PermissionsModal({
             >
               Cancel
             </button>
-            <button
+            {!readOnly && <button
               type="button"
-              onClick={() => {
-                onSave?.(perms, assignedAccounts);
-                onClose();
-              }}
+              disabled={isLoading || isSaving}
+              onClick={() => void handleSave()}
               className="btn btn-sm btn-primary rounded-xl font-medium"
             >
-              Save permissions
-            </button>
+              {isLoading ? 'Loading…' : isSaving ? 'Saving…' : 'Save permissions'}
+            </button>}
           </div>
+          {saveError && <p role="alert" className="mt-3 text-sm text-error">{saveError}</p>}
         </div>
       </div>
       <div className="modal-backdrop" onClick={onClose} />

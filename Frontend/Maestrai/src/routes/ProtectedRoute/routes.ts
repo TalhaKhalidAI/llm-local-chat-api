@@ -1,5 +1,5 @@
 import { lazy } from "react"
-import { hocComponent } from "../../HOCS/AuthHOC"
+import { withPermission } from "../../HOCS/withPermissions"
 const Chat = lazy(() => import('../../pages/Chat/index'));
 const DescribeImage = lazy(() => import('../../pages/DescribeImage/index'));
 const MessageDetails = lazy(() => import('../../pages/MessageDetails/index'));
@@ -8,17 +8,15 @@ const Memory = lazy(() => import('../../pages/Memory/index'));
 const Usage = lazy(() => import('../../pages/Usage/index'));
 const Trash = lazy(() => import('../../pages/Trash/index'));
 const Security = lazy(() => import('../../pages/Security/index'));
-const AdminOverview = lazy(() => import('../../pages/AdminOverview/index'));
-const AdminUsers = lazy(() => import('../../pages/AdminUsers/index'));
-const AdminConversations = lazy(() => import('../../pages/AdminConversations/index'));
-const AdminProjects = lazy(() => import('../../pages/AdminProjects/index'));
-const AdminUsage = lazy(() => import('../../pages/AdminUsage/index'));
-const AdminModels = lazy(() => import('../../pages/AdminModels/index'));
-const Delegate = lazy(() => import('../../pages/Delegate/index'));
+const AdminOverview = withPermission(lazy(() => import('../../pages/AdminOverview/index')), 'admin-overview');
+const AdminUsers = withPermission(lazy(() => import('../../pages/AdminUsers/index')), 'admin-users');
+const AdminConversations = withPermission(lazy(() => import('../../pages/AdminConversations/index')), 'admin-conversations');
+const AdminProjects = withPermission(lazy(() => import('../../pages/AdminProjects/index')), 'admin-projects');
+const AdminUsage = withPermission(lazy(() => import('../../pages/AdminUsage/index')), 'admin-usage');
+const AdminModels = withPermission(lazy(() => import('../../pages/AdminModels/index')), 'admin-models');
+const Delegate = withPermission(lazy(() => import('../../pages/Delegate/index')), 'delegate');
 import { Navigate } from 'react-router-dom';
 import NotFound from "@/pages/NotFound";
-// const MainRoute = lazy(() => import("../../pages/MainPage/index"))
-// const ProtectedMainRoute = hocComponent(MainRoute)
 
 export const routeSlice = [
   { path: '/chat', component: Chat },

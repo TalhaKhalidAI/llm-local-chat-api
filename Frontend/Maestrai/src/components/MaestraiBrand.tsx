@@ -1,7 +1,7 @@
 import React from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useLogoutMutation } from '../api/auth/useLogoutMutation';
-import { useAuthStore } from '../store/authStore';
+import { useAuthStore, usePermissions } from '../store/authStore';
 
 export function MaestraiLogo({ className = 'w-5 h-5' }: { className?: string }) {
   return (
@@ -46,6 +46,7 @@ export type ShellVariant = 'app' | 'admin' | 'delegate';
 interface NavItem {
   label: string;
   to: string;
+  permission?: string;
 }
 
 const NAV_ITEMS: Record<ShellVariant, NavItem[]> = {
@@ -59,16 +60,16 @@ const NAV_ITEMS: Record<ShellVariant, NavItem[]> = {
     { label: 'Security', to: '/security' },
   ],
   admin: [
-    { label: 'Dashboard', to: '/admin/overview' },
-    { label: 'Users', to: '/admin/users' },
-    { label: 'Conversations', to: '/admin/conversations' },
-    { label: 'Projects', to: '/admin/projects' },
-    { label: 'Usage', to: '/admin/usage' },
-    { label: 'Models and system', to: '/admin/models' },
+    { label: 'Dashboard', to: '/admin/overview', permission: 'admin.users.view' },
+    { label: 'Users', to: '/admin/users', permission: 'admin.users.view' },
+    { label: 'Conversations', to: '/admin/conversations', permission: 'admin.users.view' },
+    { label: 'Projects', to: '/admin/projects', permission: 'admin.users.view' },
+    { label: 'Usage', to: '/admin/usage', permission: 'admin.users.view' },
+    { label: 'Models and system', to: '/admin/models', permission: 'admin.models.view' },
   ],
   delegate: [
     { label: 'My assigned accounts', to: '/delegate' },
-    { label: 'Their history', to: '/memory?scope=assigned' },
+    { label: 'Their history', to: '/memory?scope=assigned', permission: 'admin.history.view' },
   ],
 };
 
@@ -92,10 +93,17 @@ export function AppShell({
 }: AppShellProps) {
   const location = useLocation();
   const storeUsername = useAuthStore((s) => s.user?.username);
+  const { isAdmin, hasPermission } = usePermissions();
   const logoutMutation = useLogoutMutation();
 
   const displayUsername = username ?? storeUsername ?? '[username]';
-  const items = NAV_ITEMS[variant];
+  const items = NAV_ITEMS[variant].filter((item) => !item.permission || hasPermission(item.permission));
+  const canViewAdminUsers = isAdmin || hasPermission('admin.users.view');
+  const canOpenAdmin = canViewAdminUsers || hasPermission('admin.models.view');
+  const adminEntryPath = canViewAdminUsers ? '/admin/overview' : '/admin/models';
+  const canOpenDelegate =
+    hasPermission('refer.other_account.update') ||
+    hasPermission('admin.users.view');
   const drawerId = `maestrai-drawer-${variant}`;
 
   const isActive = (to: string) => {
@@ -176,15 +184,21 @@ export function AppShell({
           <div className="pt-4 space-y-2 border-t border-base-300/60">
             {variant === 'app' ? (
               <>
-                <div className="flex flex-wrap gap-1 px-1 pb-1">
-                  <Link to="/admin/overview" className="link link-hover text-xs text-base-content/60">
-                    Admin
-                  </Link>
-                  <span className="text-xs text-base-content/30">·</span>
-                  <Link to="/delegate" className="link link-hover text-xs text-base-content/60">
-                    Delegate
-                  </Link>
-                </div>
+                {(canOpenAdmin || canOpenDelegate) && (
+                  <div className="flex flex-wrap gap-1 px-1 pb-1">
+                    {canOpenAdmin && (
+                      <Link to={adminEntryPath} className="link link-hover text-xs text-base-content/60">
+                        Admin console
+                      </Link>
+                    )}
+                    {canOpenAdmin && canOpenDelegate && <span className="text-xs text-base-content/30">·</span>}
+                    {canOpenDelegate && (
+                      <Link to="/delegate" className="link link-hover text-xs text-base-content/60">
+                        Delegate
+                      </Link>
+                    )}
+                  </div>
+                )}
                 <p className="px-1 text-xs text-base-content/60 truncate">
                   Signed in as {displayUsername}
                 </p>

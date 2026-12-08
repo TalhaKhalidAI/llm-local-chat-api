@@ -2,48 +2,45 @@
 import { type ComponentType, useEffect, useState } from "react";
 import { Navigate } from "react-router-dom";
 import { useAuthStore } from "../store/authStore";
-import { http } from "../api/http/https";
+import { useAuthSessionQuery } from "../api/auth/query";
 
 export const withAuth = <P extends object>(
   Component: ComponentType<P>
 ) => {
   const Wrapper = (props: P) => {
-    const { user, isAuthenticated, setUser, logout } = useAuthStore();
+    const { user, isAuthenticated, setUser, setPermissions, logout } = useAuthStore();
     const [loading, setLoading] = useState(true);
+    const sessionQuery = useAuthSessionQuery();
 
     useEffect(() => {
-      // If user already exists in store, skip validation
-      if (user) {
+      if (sessionQuery.data) {
+        const { profile, permissions } = sessionQuery.data;
+        setUser({
+          ...profile,
+          name: profile.full_name || profile.username,
+          role: permissions.role,
+          user_role: permissions.role,
+          is_admin: permissions.is_admin,
+          permissions: permissions.permissions,
+          referred_account_ids: permissions.referred_account_ids,
+        });
+        setPermissions(
+          permissions.permissions,
+          permissions.referred_account_ids,
+          permissions.is_admin,
+          permissions.role,
+        );
         setLoading(false);
-        return;
+      } else if (sessionQuery.isError) {
+        const errorStatus = (sessionQuery.error as { status?: number }).status;
+        if (errorStatus === 401) logout();
+        setLoading(false);
       }
+    }, [sessionQuery.data, sessionQuery.error, sessionQuery.isError, setPermissions, setUser, logout]);
 
-      const validateSession = async () => {
-        try {
-          // ✅ Cookie sent automatically (withCredentials: true)
-          const response = await http.get<{
-            id: number;
-            username: string;
-            email: string;
-            full_name: string | null;
-            user_role: string;
-            is_active: boolean;
-            disabled: boolean;
-          }>('/app/v1/users/me');
-          setUser({
-            ...response,
-            name: response.full_name || response.username,
-            role: response.user_role,
-          });
-        } catch {
-          logout();
-        } finally {
-          setLoading(false);
-        }
-      };
-
-      validateSession();
-    }, []);
+    useEffect(() => {
+      setLoading(sessionQuery.isLoading && !user);
+    }, [sessionQuery.isLoading, user]);
 
     if (loading) {
       return (

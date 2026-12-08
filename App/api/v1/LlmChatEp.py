@@ -923,6 +923,7 @@ async def completion(
         conversation_id=getattr(request, "conversation_id", None),
         session_id=getattr(request, "session_id", None) or req.headers.get("x-session-id"),
         parent_message_id=getattr(request, "parent_message_id", None),
+        parent_message_id_explicit=getattr(request, "parent_message_id_explicit", False),
     )
     tenant_user_id = turn_ctx.tenant_user_id
     tenant_session_id = turn_ctx.conversation_id
@@ -2001,6 +2002,7 @@ async def chat_with_uploaded_image(
         default=None,
         description="Optional parent Message UUID for branching (auto-chains latest message when omitted)",
     ),
+    parent_message_id_explicit: bool = Form(default=False),
     agentic_mode: bool = Form(
         default=False,
         description="False = Fast 1-pass pre-fetch mode; True = Multi-step ReAct Agentic mode where LLM chooses & chains DB/Web/Weather tools",
@@ -2027,6 +2029,7 @@ async def chat_with_uploaded_image(
         conversation_id=conversation_id,
         session_id=req.headers.get("x-session-id"),
         parent_message_id=parent_message_id,
+        parent_message_id_explicit=parent_message_id_explicit,
     )
     uid = turn_ctx.tenant_user_id
     sid = turn_ctx.conversation_id

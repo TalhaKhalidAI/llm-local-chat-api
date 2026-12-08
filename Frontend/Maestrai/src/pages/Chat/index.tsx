@@ -1,58 +1,198 @@
-import { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { MaestraiLogo } from '../../components/MaestraiBrand';
 import { AdvancedSettingsDrawer } from './AdvancedSettingsDrawer';
 import {
-  DEFAULT_ADVANCED_SETTINGS,
-  INITIAL_CONVERSATIONS,
-  INITIAL_MESSAGES,
-  INITIAL_SOURCES,
+  useChatDataQuery,
+  useChatMessagesQuery,
+  useSendChatMutation,
+  useUpdateConversationMutation,
 } from './query';
-import type { AdvancedSettingsState, ChatMessageItem, ComposerMode } from './types';
+import type { ChatMessageItem, ComposerMode } from './types';
+import { useChatSettingsStore } from '../../store/chatSettingsStore';
 
 function Chat() {
   const navigate = useNavigate();
-  const [conversations] = useState(INITIAL_CONVERSATIONS);
-  const [activeConvId, setActiveConvId] = useState('c1');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeConvId = searchParams.get('conversation_id');
+  const selectedProject = searchParams.get('project_id') ?? 'all';
+  const hasInitializedConversation = useRef(false);
   const [convSearch, setConvSearch] = useState('');
-  const [selectedProject, setSelectedProject] = useState('all');
-  const [selectedModel, setSelectedModel] = useState('Llama-3.1-8B-Instruct');
-  const [messages, setMessages] = useState<ChatMessageItem[]>(INITIAL_MESSAGES);
+  const [selectedModelOverride, setSelectedModelOverride] = useState('');
   const [input, setInput] = useState('');
+  const [error, setError] = useState('');
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [mode, setMode] = useState<ComposerMode>('chat');
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [useWeb, setUseWeb] = useState(false);
   const [useDocs, setUseDocs] = useState(false);
   const [useAgent, setUseAgent] = useState(true);
   const [agentSteps, setAgentSteps] = useState(3);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [advSettings, setAdvSettings] = useState<AdvancedSettingsState>(DEFAULT_ADVANCED_SETTINGS);
+  const advSettings = useChatSettingsStore((state) => state.advancedSettings);
+  const setAdvSettings = useChatSettingsStore((state) => state.setAdvancedSettings);
+  const dataQuery = useChatDataQuery();
+  const selectedModel = selectedModelOverride || dataQuery.data?.model.active_model || '';
+  const messagesQuery = useChatMessagesQuery(activeConvId ?? undefined);
+  const sendChat = useSendChatMutation();
+  const updateConversation = useUpdateConversationMutation();
+  const activeConvData = dataQuery.data?.conversations.find((conversation) => conversation.id === activeConvId);
+  const conversations = (dataQuery.data?.conversations ?? []).map((conversation) => ({
+    id: conversation.id,
+    title: conversation.title,
+    pinned: conversation.is_pinned,
+    projectId: conversation.project_id ?? 'all',
+    project: dataQuery.data?.projects.find((project) => project.id === conversation.project_id)?.name ?? 'Standalone',
+    archived: conversation.is_archived,
+  }));
+  const messages: ChatMessageItem[] = (messagesQuery.data ?? []).map((message) => ({
+    id: message.id,
+    role: message.role === 'user' ? 'user' : 'assistant',
+    content: message.content ?? '',
+    sources: message.citations.map((citation, sourceIndex) => ({
+      index: sourceIndex + 1,
+      type: (citation.source_type === 'image' || citation.source_type === 'code' || citation.source_type === 'document'
+        ? citation.source_type
+        : 'web') as 'web' | 'document' | 'image' | 'code',
+      title: citation.title ?? citation.url ?? `Source ${sourceIndex + 1}`,
+      subtitle: citation.snippet ?? citation.url ?? citation.url_or_path ?? '',
+    })),
+    stepsLabel: message.tool_calls.length
+      ? `Steps (${message.tool_calls.length}): ${message.tool_calls.map((step) => `${step.tool_name ?? 'tool'} ${step.duration_ms ?? 0} ms`).join(', ')}`
+      : undefined,
+    userFeedback: message.user_feedback,
+    parentMessageId: message.parent_message_id,
+  }));
 
-  const activeConv = conversations.find((c) => c.id === activeConvId) || conversations[0];
+  useEffect(() => {
+    const projectId = searchParams.get('project_id');
+    if (
+      !projectId
+      || searchParams.has('conversation_id')
+      || searchParams.get('new_chat') === '1'
+      || !dataQuery.data
+    ) return;
+    const firstProjectConversation = dataQuery.data.conversations.find(
+      (conversation) => conversation.project_id === projectId,
+    );
+    if (!firstProjectConversation) return;
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('conversation_id', firstProjectConversation.id);
+    setSearchParams(nextParams, { replace: true });
+  }, [dataQuery.data, searchParams, setSearchParams]);
+
+  useEffect(() => {
+    if (hasInitializedConversation.current || !dataQuery.data) return;
+    if (!activeConvId && selectedProject === 'all' && searchParams.get('new_chat') !== '1') {
+      const conversationToOpen = dataQuery.data.conversations[0];
+      if (conversationToOpen) setSearchParams({ conversation_id: conversationToOpen.id }, { replace: true });
+    }
+    hasInitializedConversation.current = true;
+  }, [activeConvId, dataQuery.data, searchParams, selectedProject, setSearchParams]);
+
+  const activeConv = conversations.find((conversation) => conversation.id === activeConvId);
   const filteredConvs = conversations.filter((c) => {
     const matchText = !convSearch.trim() || c.title.toLowerCase().includes(convSearch.toLowerCase());
-    const matchProj = selectedProject === 'all' || c.project === selectedProject;
+    const matchProj = selectedProject === 'all' || c.projectId === selectedProject;
     return matchText && matchProj;
   });
 
   const pinned = filteredConvs.filter((c) => c.pinned);
   const recent = filteredConvs.filter((c) => !c.pinned);
 
-  const handleSend = (e: React.FormEvent) => {
-    e.preventDefault();
-    const text = input.trim();
-    if (!text) return;
-    const userMsg: ChatMessageItem = { id: `u-${Date.now()}`, role: 'user', content: text };
-    const assistantMsg: ChatMessageItem = {
-      id: `a-${Date.now() + 1}`,
-      role: 'assistant',
-      content: `[Assistant reply for "${text}" in ${mode} mode]`,
-      sources: INITIAL_SOURCES,
-      stepsLabel: useAgent ? `Steps (${agentSteps}): web_search [N] ms, db_lookup [N] ms` : undefined,
-      versionIndex: 1,
-      versionTotal: 1,
-    };
-    setMessages((prev) => [...prev, userMsg, assistantMsg]);
-    setInput('');
+  const submitPrompt = async (
+    text: string,
+    branchFromUserMessage?: ChatMessageItem,
+    clearComposer = false,
+  ) => {
+    if (!text.trim() || !selectedModel) return;
+    const branchUserIndex = branchFromUserMessage
+      ? messages.findIndex((message) => message.id === branchFromUserMessage.id)
+      : -1;
+    const history = branchUserIndex >= 0 ? messages.slice(0, branchUserIndex) : messages;
+    const requestMessages = [
+      ...history.map(({ role, content }) => ({ role, content })),
+      { role: 'user', content: text.trim() },
+    ];
+    setError('');
+    setUploadProgress(selectedFile ? 0 : null);
+    try {
+      const response = await sendChat.mutateAsync({
+        model: selectedModel,
+        messages: requestMessages,
+        conversationId: activeConvId ?? undefined,
+        projectId: selectedProject === 'all' ? undefined : selectedProject,
+        ...(branchFromUserMessage && branchUserIndex >= 0
+          ? {
+              parentMessageId: branchFromUserMessage.parentMessageId,
+              parentMessageIdExplicit: true,
+            }
+          : {}),
+        settings: advSettings,
+        useWeb,
+        useRag: useDocs,
+        agenticMode: useAgent,
+        maxAgentSteps: agentSteps,
+        file: selectedFile ?? undefined,
+        onUploadProgress: setUploadProgress,
+      });
+      setSearchParams({
+        conversation_id: response.conversation_id,
+        ...(selectedProject !== 'all' ? { project_id: selectedProject } : {}),
+      });
+      if (clearComposer) {
+        setInput('');
+        setSelectedFile(null);
+        setEditingMessageId(null);
+      }
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Could not send this message.');
+    } finally {
+      setUploadProgress(null);
+    }
+  };
+
+  const handleSend = (event: React.FormEvent) => {
+    event.preventDefault();
+    const branchUserMessage = editingMessageId
+      ? messages.find((message) => message.id === editingMessageId)
+      : undefined;
+    void submitPrompt(input, branchUserMessage, true);
+  };
+
+  const editMessage = (message: ChatMessageItem) => {
+    setEditingMessageId(message.id);
+    setInput(message.content);
+    setError('');
+  };
+
+  const selectConversation = (conversationId: string) => {
+    const conversation = dataQuery.data?.conversations.find((item) => item.id === conversationId);
+    const projectId = conversation?.project_id ?? 'all';
+    setSearchParams({
+      conversation_id: conversationId,
+      ...(projectId !== 'all' ? { project_id: projectId } : {}),
+    });
+  };
+
+  const handleRegenerate = (message: ChatMessageItem) => {
+    const userMessage = messages.find(
+      (item) => item.id === message.parentMessageId && item.role === 'user',
+    );
+    if (!userMessage) {
+      setError('Could not find the message to resend.');
+      return;
+    }
+    void submitPrompt(userMessage.content, userMessage);
+  };
+
+  const handleFileDrop = (event: React.DragEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setIsDraggingFile(false);
+    const file = event.dataTransfer.files[0];
+    if (file) setSelectedFile(file);
   };
 
   return (
@@ -66,9 +206,13 @@ function Chat() {
           <div className="flex items-center gap-3 min-w-0">
             <label
               htmlFor="chat-sidebar-drawer"
-              className="btn btn-sm bg-base-100 border-base-300 rounded-xl lg:hidden"
+              aria-label="Open chat menu"
+              title="Open menu"
+              className="btn btn-square btn-sm bg-base-100 border-base-300 rounded-xl lg:hidden"
             >
-              Menu
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true" className="h-5 w-5">
+                <path strokeLinecap="round" d="M4 6h16M4 12h16M4 18h16" />
+              </svg>
             </label>
             <h1 className="font-semibold text-base text-base-content truncate">
               {activeConv?.title || 'New conversation'}
@@ -78,31 +222,87 @@ function Chat() {
           <div className="flex items-center gap-2 flex-wrap">
             <select
               value={selectedModel}
-              onChange={(e) => setSelectedModel(e.target.value)}
+              onChange={(e) => setSelectedModelOverride(e.target.value)}
+              disabled={!dataQuery.data?.model.ready || !dataQuery.data.model.active_model}
               className="select select-sm select-bordered bg-base-100 border-base-300 rounded-xl text-sm font-medium"
             >
-              <option value="Llama-3.1-8B-Instruct">Llama-3.1-8B-Instruct</option>
-              <option value="Qwen2.5-Coder-7B-Instruct">Qwen2.5-Coder-7B-Instruct</option>
-              <option value="DeepSeek-V2-Lite-Chat">DeepSeek-V2-Lite-Chat</option>
+              {dataQuery.data?.model.active_model
+                ? <option value={dataQuery.data.model.active_model}>{dataQuery.data.model.active_model}</option>
+                : <option value="">No model loaded</option>}
             </select>
-            <button type="button" className="btn btn-sm bg-base-100 border-base-300 rounded-xl font-medium">
-              Pin
+            <button
+              type="button"
+              disabled={!activeConv || updateConversation.isPending}
+              onClick={() => activeConv && updateConversation.mutate({
+                id: activeConv.id,
+                changes: { is_pinned: !activeConvData?.is_pinned },
+              })}
+              className="btn btn-sm bg-base-100 border-base-300 rounded-xl font-medium"
+            >
+              {activeConvData?.is_pinned ? 'Unpin' : 'Pin'}
             </button>
-            <button type="button" className="btn btn-sm bg-base-100 border-base-300 rounded-xl font-medium">
-              Archive
+            <button
+              type="button"
+              disabled={!activeConv || updateConversation.isPending}
+              onClick={() => {
+                if (!activeConv) return;
+                updateConversation.mutate({ id: activeConv.id, changes: { is_archived: !activeConvData?.is_archived } });
+              }}
+              className="btn btn-sm bg-base-100 border-base-300 rounded-xl font-medium"
+            >
+              {activeConvData?.is_archived ? 'Unarchive' : 'Archive'}
             </button>
           </div>
         </header>
+
+        {dataQuery.isError && (
+          <p role="alert" className="alert alert-error mx-4 mt-3 text-sm">
+            {dataQuery.error instanceof Error ? dataQuery.error.message : 'Could not load chat data.'}
+          </p>
+        )}
+        {dataQuery.data && !dataQuery.data.model.ready && (
+          <p role="status" className="alert alert-warning mx-4 mt-3 text-sm">
+            No language model is loaded. Ask an administrator to load one before chatting.
+          </p>
+        )}
+        {messagesQuery.isError && (
+          <p role="alert" className="alert alert-error mx-4 mt-3 text-sm">
+            {messagesQuery.error instanceof Error ? messagesQuery.error.message : 'Could not load conversation messages.'}
+          </p>
+        )}
+        {error && <p role="alert" className="alert alert-error mx-4 mt-3 text-sm">{error}</p>}
 
         <div className="flex-1 flex min-h-0 overflow-hidden">
           {/* Chat Thread + Composer */}
           <div className="flex-1 flex flex-col min-w-0 bg-base-200">
             <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
+              {messagesQuery.isLoading && <p role="status" className="text-sm text-base-content/60">Loading messages…</p>}
+              {!messagesQuery.isLoading && messages.length === 0 && (
+                <p className="text-sm text-base-content/60">Start a conversation by sending a message.</p>
+              )}
               {messages.map((msg) =>
                 msg.role === 'user' ? (
-                  <div key={msg.id} className="flex justify-end">
+                  <div key={msg.id} className="flex flex-col items-end gap-1">
                     <div className="max-w-xs sm:max-w-md rounded-2xl bg-secondary px-4 py-3 text-sm text-base-content">
                       {msg.content}
+                    </div>
+                    <div className="flex gap-1">
+                      <button
+                        type="button"
+                        disabled={sendChat.isPending}
+                        onClick={() => editMessage(msg)}
+                        className="btn btn-xs bg-base-100 border-base-300 hover:bg-base-200 rounded-xl font-medium"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sendChat.isPending}
+                        onClick={() => void submitPrompt(msg.content, msg)}
+                        className="btn btn-xs bg-base-100 border-base-300 hover:bg-base-200 rounded-xl font-medium"
+                      >
+                        Resend
+                      </button>
                     </div>
                   </div>
                 ) : (
@@ -133,16 +333,15 @@ function Chat() {
                       )}
 
                       <div className="flex flex-wrap items-center gap-2 pt-1">
-                        {['Good', 'Bad', 'Edit', 'Regenerate'].map((act) => (
-                          <button
-                            key={act}
-                            type="button"
-                            className="btn btn-xs sm:btn-sm bg-base-100 border-base-300 hover:bg-base-200 rounded-xl font-medium"
-                          >
-                            {act}
-                          </button>
-                        ))}
-                        {msg.versionTotal && (
+                        <button
+                          type="button"
+                          disabled={sendChat.isPending}
+                          onClick={() => handleRegenerate(msg)}
+                          className="btn btn-xs sm:btn-sm bg-base-100 border-base-300 hover:bg-base-200 rounded-xl font-medium"
+                        >
+                          Regenerate
+                        </button>
+                        {msg.versionTotal && msg.versionTotal > 1 && (
                           <button
                             type="button"
                             className="btn btn-xs sm:btn-sm bg-base-100 border-base-300 rounded-xl font-medium"
@@ -160,8 +359,41 @@ function Chat() {
             {/* Bottom Composer */}
             <form
               onSubmit={handleSend}
-              className="bg-base-100 border-t border-base-300 p-3 sm:p-4 space-y-2.5 shrink-0"
+              onDragOver={(event) => {
+                if (!Array.from(event.dataTransfer.types).includes('Files')) return;
+                event.preventDefault();
+                setIsDraggingFile(true);
+              }}
+              onDragLeave={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                  setIsDraggingFile(false);
+                }
+              }}
+              onDrop={handleFileDrop}
+              className={`relative bg-base-100 border-t p-3 sm:p-4 space-y-2.5 shrink-0 ${
+                isDraggingFile ? 'border-primary ring-2 ring-primary/30' : 'border-base-300'
+              }`}
             >
+              {isDraggingFile && (
+                <div className="pointer-events-none absolute inset-2 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-primary bg-base-100/95 text-sm font-semibold text-primary">
+                  Drop file to attach
+                </div>
+              )}
+              {editingMessageId && (
+                <div className="flex items-center justify-between rounded-lg bg-secondary px-3 py-2 text-sm text-base-content">
+                  <span>Editing message — sending creates a new branch.</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingMessageId(null);
+                      setInput('');
+                    }}
+                    className="btn btn-ghost btn-xs"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
               {/* Mode tabs */}
               <div className="inline-flex rounded-xl border border-base-300 bg-base-100 p-0.5">
                 {(['chat', 'file', 'code'] as ComposerMode[]).map((m) => (
@@ -243,8 +475,42 @@ function Chat() {
               <div className="flex items-center gap-2">
                 <label className="btn btn-sm sm:btn-md bg-base-100 border-base-300 rounded-xl font-medium cursor-pointer">
                   Attach
-                  <input type="file" className="hidden" />
+                  <input
+                    type="file"
+                    accept="image/*,.pdf,.doc,.docx,.csv,.txt,.json,.md"
+                    className="hidden"
+                    onChange={(event) => setSelectedFile(event.target.files?.[0] ?? null)}
+                  />
                 </label>
+                {selectedFile && (
+                  <div className="min-w-0 flex-1 text-xs text-base-content/70">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate">{selectedFile.name}</span>
+                      <button
+                        type="button"
+                        disabled={sendChat.isPending}
+                        onClick={() => setSelectedFile(null)}
+                        className="btn btn-xs"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                    {sendChat.isPending && (
+                      <div className="mt-1 space-y-1" role="status" aria-live="polite">
+                        <progress
+                          className="progress progress-primary w-full"
+                          {...(uploadProgress === null ? {} : { value: uploadProgress, max: 100 })}
+                          aria-label="File upload progress"
+                        />
+                        <span>{uploadProgress === null
+                          ? 'Uploading file…'
+                          : uploadProgress < 100
+                            ? `Uploading file… ${uploadProgress}%`
+                            : 'Upload complete. Processing file…'}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
                 <input
                   type="text"
                   value={input}
@@ -252,8 +518,8 @@ function Chat() {
                   placeholder="Message"
                   className="input input-bordered bg-base-200 border-base-300 rounded-xl flex-1 text-sm"
                 />
-                <button type="submit" className="btn btn-primary btn-sm sm:btn-md rounded-xl px-5 font-semibold">
-                  Send
+                <button type="submit" disabled={sendChat.isPending || !selectedModel} className="btn btn-primary btn-sm sm:btn-md rounded-xl px-5 font-semibold">
+                  {sendChat.isPending ? (selectedFile ? 'Uploading…' : 'Sending…') : editingMessageId ? 'Resend' : 'Send'}
                 </button>
               </div>
             </form>
@@ -265,9 +531,9 @@ function Chat() {
               <div className="text-[11px] font-semibold uppercase tracking-wider text-base-content/60">
                 Sources
               </div>
-              {INITIAL_SOURCES.map((src) => (
+              {messages.flatMap((message) => message.sources ?? []).map((src) => (
                 <div
-                  key={src.index}
+                  key={`${src.index}-${src.title}`}
                   className="card bg-base-100 border border-base-300 rounded-xl p-3 space-y-1"
                 >
                   <div className="flex items-center gap-2">
@@ -286,7 +552,7 @@ function Chat() {
                 This conversation
               </div>
               <div className="card bg-base-100 border border-base-300 rounded-xl p-3.5 text-sm font-semibold text-base-content">
-                [N] requests · [N] tokens
+                {messages.filter((message) => message.role === 'user').length} requests · {messages.length} messages
               </div>
               <button
                 type="button"
@@ -321,7 +587,16 @@ function Chat() {
 
             <button
               type="button"
-              onClick={() => setMessages([])}
+              onClick={() => {
+                setSearchParams({
+                  ...(selectedProject !== 'all' ? { project_id: selectedProject } : {}),
+                  new_chat: '1',
+                });
+                setInput('');
+                setSelectedFile(null);
+                setEditingMessageId(null);
+                setError('');
+              }}
               className="btn btn-primary btn-sm w-full rounded-xl font-semibold h-10"
             >
               New chat
@@ -337,12 +612,22 @@ function Chat() {
 
             <select
               value={selectedProject}
-              onChange={(e) => setSelectedProject(e.target.value)}
+              onChange={(event) => {
+                const nextParams = new URLSearchParams(searchParams);
+                nextParams.delete('conversation_id');
+                if (event.target.value === 'all') {
+                  nextParams.delete('project_id');
+                } else {
+                  nextParams.set('project_id', event.target.value);
+                }
+                setSearchParams(nextParams);
+              }}
               className="select select-sm select-bordered bg-base-100 border-base-300 rounded-xl w-full font-medium"
             >
               <option value="all">All projects</option>
-              <option value="VeriFlow Backend">VeriFlow Backend</option>
-              <option value="Contracts">Contracts</option>
+              {(dataQuery.data?.projects ?? []).map((project) => (
+                <option key={project.id} value={project.id}>{project.name}</option>
+              ))}
             </select>
 
             {pinned.length > 0 && (
@@ -354,7 +639,7 @@ function Chat() {
                   <button
                     key={conv.id}
                     type="button"
-                    onClick={() => setActiveConvId(conv.id)}
+                    onClick={() => selectConversation(conv.id)}
                     className={`btn btn-sm w-full justify-start rounded-xl font-medium border truncate ${
                       activeConvId === conv.id
                         ? 'bg-secondary border-primary/20 text-base-content'
@@ -376,7 +661,7 @@ function Chat() {
                   <button
                     key={conv.id}
                     type="button"
-                    onClick={() => setActiveConvId(conv.id)}
+                    onClick={() => selectConversation(conv.id)}
                     className={`btn btn-sm w-full justify-start rounded-xl font-medium border truncate ${
                       activeConvId === conv.id
                         ? 'bg-secondary border-primary/20 text-base-content'

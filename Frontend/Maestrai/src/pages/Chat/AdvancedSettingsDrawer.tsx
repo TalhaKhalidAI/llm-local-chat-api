@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { AdvancedSettingsState } from './types';
 import { DEFAULT_ADVANCED_SETTINGS } from './query';
 
@@ -18,6 +18,10 @@ export function AdvancedSettingsDrawer({
   const [draft, setDraft] = useState<AdvancedSettingsState>(value);
   const [newPrompt, setNewPrompt] = useState('');
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (open) setDraft(value);
+  }, [open, value]);
 
   if (!open) return null;
 

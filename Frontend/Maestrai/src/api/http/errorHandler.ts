@@ -1,6 +1,4 @@
 // src/api/http/errorHandler.ts
-import { ToastMsgs } from "../toastUtils";
-
 // ✅ Define error messages by status code
 export const ERROR_MESSAGES: Record<number, string> = {
     400: 'Bad request. Please check your input.',
@@ -76,7 +74,7 @@ export const extractFieldErrors = (data: any): Record<string, string> => {
     }
     
     // ✅ Handle array of errors directly
-    if (Array.isArray(data) && !data.detail) {
+    if (Array.isArray(data)) {
         data.forEach((item: any) => {
             let field = 'general';
             if (item.loc && Array.isArray(item.loc)) {
