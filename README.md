@@ -69,6 +69,13 @@ A production-grade FastAPI local LLM serving platform featuring **True Iteration
 - Full SQLite persistence hierarchy: Projects -> Conversations -> Branching Messages -> Tool Calls -> Citations -> Token Usage Ledger.
 - Rate limiting via SlowAPI + Redis middlewares (Idempotency, Body Size Limit, GZip, Request ID, and global Kill Switch).
 
+### 6. Maestrai Chat Web UI (`Frontend/Maestrai`)
+- Project-scoped conversations: starting a new chat while a project is selected keeps that project as the destination.
+- Edit and resend user messages, or regenerate an assistant response, as non-destructive message branches.
+- Attach files with the file picker or drag and drop; multipart uploads show upload progress. Upload processing is limited to 15 MB per file.
+- Mobile conversation sidebar opens from a hamburger menu. Message rating controls are not currently exposed in the UI.
+- Chat completion requests allow up to five minutes for local model generation; other API requests keep the standard HTTP timeout.
+
 ---
 
 ## Tech Stack
@@ -177,6 +184,21 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ```
 Swagger UI is available offline at `http://localhost:8000/docs`.
 
+### 5. Run the Maestrai frontend
+```bash
+cd Frontend/Maestrai
+pnpm install
+pnpm run dev
+```
+The Vite development server listens on port `4000` and proxies `/app`, `/health`, and `/reset-kill-switch` to the API at `http://127.0.0.1:8000`. Configure `VITE_API_URL` in `Frontend/Maestrai/.env.local` only when the API should be called at a different origin; when using a separate origin, configure the API's `ALLOWED_ORIGINS` accordingly.
+
+Build the frontend with:
+```bash
+pnpm run build
+```
+
+The frontend uses the dependencies declared in `Frontend/Maestrai/package.json` and its pnpm lockfile.
+
 ---
 
 ## API Endpoints
@@ -192,7 +214,7 @@ Swagger UI is available offline at `http://localhost:8000/docs`.
 | POST | `/app/v1/vision/unload_model` | Unload resident Vision model and free system memory |
 | GET | `/app/v1/vision/models` | List available vision `.gguf` models and `mmproj` projectors strictly in `VISION_MODEL_PATH` |
 | GET | `/app/v1/vision/active_model` | Get status, active model/mmproj names, and paths for currently resident vision model |
-| POST | `/app/v1/chat/completions` | OpenAI-compatible chat completion supporting JSON or `multipart/form-data` (`request` JSON + optional `image`/document upload), strict tenant isolation (`user_id`, `session_id`), RAG, live web search, tool calls, GBNF structured outputs, and SSE streaming |
+| POST | `/app/v1/chat/completions` | OpenAI-compatible chat completion supporting JSON or `multipart/form-data` (`request` JSON + optional `image`/document upload), strict tenant isolation (`user_id`, `session_id`), RAG, live web search, tool calls, message branching, GBNF structured outputs, and SSE streaming |
 | POST | `/app/v1/vision/describe` | Upload an image (processed 100% in RAM) to get a structured `VisionReport` + OCR and index it in ChromaDB |
 | POST | `/app/v1/chat/completions/upload` | Dedicated multipart upload endpoint for chatting with uploaded files/images/documents (PDF, DOCX, XLSX, CSV, ZIP, Code) with chained JSON `system_prompts` and tenant isolation |
 | POST | `/app/v1/chat/completions/code` | Dedicated Polyglot AST Coding endpoint with AST skeleton extraction, symbol indexing, and token-saving compression for large source files |

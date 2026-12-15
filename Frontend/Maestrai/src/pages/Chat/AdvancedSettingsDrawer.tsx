@@ -35,25 +35,36 @@ export function AdvancedSettingsDrawer({
     setNewPrompt('');
   };
 
-  return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/40">
-      <div className="flex-1" onClick={onClose} />
-      <div className="w-full max-w-md bg-base-100 h-full border-l border-base-300 flex flex-col justify-between p-6 overflow-y-auto">
-        <div className="space-y-5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-lg font-bold text-base-content">Advanced settings</h2>
-            <button
-              type="button"
-              onClick={onClose}
-              className="btn btn-sm bg-base-100 border-base-300 rounded-xl font-medium"
-            >
-              Close
-            </button>
-          </div>
+  const handleRemovePrompt = (idxToRemove: number) => {
+    setDraft((prev) => ({
+      ...prev,
+      systemPrompts: prev.systemPrompts.filter((_, idx) => idx !== idxToRemove),
+    }));
+  };
 
+  return (
+    <div className="fixed inset-0 z-[150] flex justify-end bg-black/40 backdrop-blur-sm">
+      <div className="flex-1" onClick={onClose} />
+      
+      {/* Main Drawer Container - Flex Col, No Scroll Here */}
+      <div className="w-full max-w-md bg-base-100 h-full border-l border-base-300 flex flex-col shadow-2xl">
+        
+        {/* 1. Header - Fixed */}
+        <div className="flex items-center justify-between p-6 pb-4 border-b border-base-300/60 shrink-0">
+          <h2 className="text-lg font-bold text-base-content">Advanced settings</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="btn btn-sm bg-base-100 border-base-300 rounded-xl font-medium"
+          >
+            Close
+          </button>
+        </div>
+
+        {/* 2. Scrollable Body */}
+        <div className="flex-1 overflow-y-auto p-6 space-y-5">
           <div className="rounded-xl bg-secondary border border-primary/20 p-3 text-xs text-base-content leading-relaxed">
-            File and Code modes use only temperature and max tokens. Code mode defaults to 0.2 and
-            1024.
+            File and Code modes use only temperature and max tokens. Code mode defaults to 0.2 and 1024.
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -136,37 +147,58 @@ export function AdvancedSettingsDrawer({
               System prompts (applied in order)
             </div>
 
-            {draft.systemPrompts.map((sp, idx) => (
-              <div
-                key={idx}
-                className="flex items-center justify-between gap-2 p-3 rounded-xl border border-base-300 bg-base-100"
-              >
-                {editingIdx === idx ? (
-                  <input
-                    type="text"
-                    value={sp}
-                    onChange={(e) => {
-                      const next = [...draft.systemPrompts];
-                      next[idx] = e.target.value;
-                      setDraft({ ...draft, systemPrompts: next });
-                    }}
-                    onBlur={() => setEditingIdx(null)}
-                    autoFocus
-                    className="input input-xs input-bordered w-full"
-                  />
-                ) : (
-                  <span className="text-sm text-base-content">{sp}</span>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setEditingIdx(editingIdx === idx ? null : idx)}
-                  className="btn btn-xs bg-base-100 border-base-300 rounded-lg shrink-0"
-                >
-                  {editingIdx === idx ? 'Done' : 'Edit'}
-                </button>
-              </div>
-            ))}
+            {/* ✅ FIX: Sirf Prompts wali list ko max-height aur scroll diya hai */}
+            <div className="max-h-[250px] overflow-y-auto space-y-2 pr-2">
+              {draft.systemPrompts.length === 0 && (
+                <div className="text-sm text-base-content/50 italic py-2">
+                  No system prompts added.
+                </div>
+              )}
 
+              {draft.systemPrompts.map((sp, idx) => (
+                <div
+                  key={idx}
+                  className="flex items-center justify-between gap-2 p-2.5 rounded-xl border border-base-300 bg-base-100"
+                >
+                  {editingIdx === idx ? (
+                    <input
+                      type="text"
+                      value={sp}
+                      onChange={(e) => {
+                        const next = [...draft.systemPrompts];
+                        next[idx] = e.target.value;
+                        setDraft({ ...draft, systemPrompts: next });
+                      }}
+                      onBlur={() => setEditingIdx(null)}
+                      autoFocus
+                      className="input input-xs input-bordered w-full"
+                    />
+                  ) : (
+                    <span className="text-sm text-base-content truncate">{sp}</span>
+                  )}
+                  
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setEditingIdx(editingIdx === idx ? null : idx)}
+                      className="btn btn-xs bg-base-100 border-base-300 rounded-lg"
+                    >
+                      {editingIdx === idx ? 'Done' : 'Edit'}
+                    </button>
+                    
+                    <button
+                      type="button"
+                      onClick={() => handleRemovePrompt(idx)}
+                      className="btn btn-xs bg-red-500/10 text-red-500 border-red-500/20 hover:bg-red-500/20 rounded-lg"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Add Prompt Input (List ke bahar) */}
             <input
               type="text"
               placeholder="Add system prompt"
@@ -178,12 +210,13 @@ export function AdvancedSettingsDrawer({
                   handleAddPrompt();
                 }
               }}
-              className="input input-bordered bg-base-100 border-base-300 rounded-xl w-full text-sm"
+              className="input input-bordered bg-base-100 border-base-300 rounded-xl w-full text-sm mt-2"
             />
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 pt-6 border-t border-base-300/60 mt-6">
+        {/* 3. Footer Buttons - Fixed */}
+        <div className="flex items-center gap-2.5 p-6 border-t border-base-300/60 shrink-0">
           <button
             type="button"
             onClick={() => setDraft(DEFAULT_ADVANCED_SETTINGS)}

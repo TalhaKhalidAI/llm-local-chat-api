@@ -36,6 +36,7 @@ export function useDescribeImageMutation() {
         const response = await http.post<unknown>('/app/v1/vision/describe', body, {
           headers: { 'Content-Type': 'multipart/form-data' },
           skipToast: true,
+           timeout: 180_000,
         });
         const description = imageDescriptionSchema.parse(response);
 
