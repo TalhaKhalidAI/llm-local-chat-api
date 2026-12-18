@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { MaestraiLogo } from '../../components/MaestraiBrand';
 import { AdvancedSettingsDrawer } from './AdvancedSettingsDrawer';
+import { DesignArtifactCard } from './DesignArtifactCard';
+import type { DesignArtifact } from './DesignArtifactCard';
 import {
   useChatDataQuery,
   useChatMessagesQuery,
@@ -47,24 +49,50 @@ function Chat() {
     project: dataQuery.data?.projects.find((project) => project.id === conversation.project_id)?.name ?? 'Standalone',
     archived: conversation.is_archived,
   }));
-  const messages: ChatMessageItem[] = (messagesQuery.data ?? []).map((message) => ({
-    id: message.id,
-    role: message.role === 'user' ? 'user' : 'assistant',
-    content: message.content ?? '',
-    sources: message.citations.map((citation, sourceIndex) => ({
-      index: sourceIndex + 1,
-      type: (citation.source_type === 'image' || citation.source_type === 'code' || citation.source_type === 'document'
-        ? citation.source_type
-        : 'web') as 'web' | 'document' | 'image' | 'code',
-      title: citation.title ?? citation.url ?? `Source ${sourceIndex + 1}`,
-      subtitle: citation.snippet ?? citation.url ?? citation.url_or_path ?? '',
-    })),
-    stepsLabel: message.tool_calls.length
-      ? `Steps (${message.tool_calls.length}): ${message.tool_calls.map((step) => `${step.tool_name ?? 'tool'} ${step.duration_ms ?? 0} ms`).join(', ')}`
-      : undefined,
-    userFeedback: message.user_feedback,
-    parentMessageId: message.parent_message_id,
-  }));
+  const messages: ChatMessageItem[] = (messagesQuery.data ?? []).map((message) => {
+    const designCitation = message.citations.find(
+      (citation) => {
+        const markup = citation.snippet?.trim() ?? '';
+        const isCompleteMarkup = /<\/svg>\s*$/i.test(markup) || /<\/html>\s*$/i.test(markup);
+        return citation.url_or_path?.startsWith('figma:') && isCompleteMarkup;
+      },
+    );
+    const [kind = 'webpage', breakpoint = 'desktop', encodedLibraries = ''] = designCitation?.url_or_path
+      ?.split(':')
+      .slice(1) ?? [];
+    const libraries = encodedLibraries
+      .split(',')
+      .filter(Boolean)
+      .map((library) => decodeURIComponent(library));
+    const designArtifact: DesignArtifact | undefined = designCitation?.snippet
+      ? {
+          kind,
+          breakpoint,
+          markup: designCitation.snippet,
+          ...(encodedLibraries ? { libraries } : {}),
+        }
+      : undefined;
+
+    return {
+      id: message.id,
+      role: message.role === 'user' ? 'user' : 'assistant',
+      content: message.content ?? '',
+      designArtifact,
+      sources: message.citations.map((citation, sourceIndex) => ({
+        index: sourceIndex + 1,
+        type: (citation.source_type === 'image' || citation.source_type === 'code' || citation.source_type === 'document'
+          ? citation.source_type
+          : 'web') as 'web' | 'document' | 'image' | 'code',
+        title: citation.title ?? citation.url ?? `Source ${sourceIndex + 1}`,
+        subtitle: citation.snippet ?? citation.url ?? citation.url_or_path ?? '',
+      })),
+      stepsLabel: message.tool_calls.length
+        ? `Steps (${message.tool_calls.length}): ${message.tool_calls.map((step) => `${step.tool_name ?? 'tool'} ${step.duration_ms ?? 0} ms`).join(', ')}`
+        : undefined,
+      userFeedback: message.user_feedback,
+      parentMessageId: message.parent_message_id,
+    };
+  });
 
   useEffect(() => {
     const projectId = searchParams.get('project_id');
@@ -320,6 +348,8 @@ function Chat() {
                           </span>
                         ))}
                       </div>
+
+                      {msg.designArtifact && <DesignArtifactCard artifact={msg.designArtifact} />}
 
                       {msg.stepsLabel && (
                         <div>

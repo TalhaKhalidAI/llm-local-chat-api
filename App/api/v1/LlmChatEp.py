@@ -322,6 +322,17 @@ def _has_weather_intent(text: str) -> bool:
     return bool(_re.search(r"\b(weather|temperature|forecast|humidity|rain|snow|wind|celsius|fahrenheit|climate|mausam)\b", text or "", _re.IGNORECASE))
 
 
+def _has_design_intent(text: str) -> bool:
+    import re as _re
+    return bool(
+        _re.search(
+            r"\b(design|redesign|mock[- ]?up|wireframe|ui|ux|interface|landing page|webpage|website|dashboard|app screen|mobile screen|chart|diagram)\b",
+            text or "",
+            _re.IGNORECASE,
+        )
+    )
+
+
 def _merge_agentic_and_client_tools(
     orch: ChatOrchestrator,
     client_tools: list[dict] | None,
@@ -400,6 +411,21 @@ def _map_compact_react_arg(tool_name: str, raw_arg: str) -> dict[str, Any]:
         if m:
             return {"page_num": int(m.group(1)), "question": m.group(2).strip() or "Describe this page."}
         return {"page_num": 1, "question": arg or "Describe this page."}
+    if tool_name == "generate_design":
+        kind = "webpage"
+        if _re.search(r"\b(chart|graph|plot|visuali[sz]ation)\b", arg, _re.IGNORECASE):
+            kind = "chart"
+        elif _re.search(r"\b(diagram|flowchart|architecture diagram)\b", arg, _re.IGNORECASE):
+            kind = "diagram"
+        elif _re.search(r"\b(mobile|phone|ios|android)\b", arg, _re.IGNORECASE):
+            kind = "mobile_screen"
+
+        breakpoint = "desktop"
+        if kind == "mobile_screen" or _re.search(r"\b(mobile|phone)\b", arg, _re.IGNORECASE):
+            breakpoint = "mobile"
+        elif _re.search(r"\btablet\b", arg, _re.IGNORECASE):
+            breakpoint = "tablet"
+        return {"kind": kind, "breakpoint": breakpoint, "brief": arg}
     return {"query": arg}
 
 
@@ -507,6 +533,11 @@ async def _execute_hybrid_react_loop(
     agent_trace: list[dict[str, Any]] = []
     seen_calls: set[str] = set()
     steps_limit = max(1, min(int(max_steps or 3), 6))
+    user_q = orch_ctx.user_query if orch_ctx is not None else next(
+        (m.get("content", "") for m in reversed(base_messages) if m.get("role") == "user"),
+        "",
+    )
+    is_design_request = _has_design_intent(user_q) and tool_choice != "none"
 
     has_external_client_tools = bool(
         client_tools
@@ -520,7 +551,9 @@ async def _execute_hybrid_react_loop(
     # =========================================================================
     # PATH A: External OpenAI Function-Calling Tools (e.g., convert_currency)
     # =========================================================================
-    if has_external_client_tools or not is_agentic:
+    if (has_external_client_tools or not is_agentic) and not (
+        is_agentic and is_design_request
+    ):
         working_msgs = [dict(m) for m in base_messages]
         msgs_with_tools = _inject_tools_into_messages(working_msgs, active_tools, tool_choice)
         step_prompt = await service.format_messages_native(msgs_with_tools, tools=active_tools)
@@ -557,8 +590,6 @@ async def _execute_hybrid_react_loop(
     # =========================================================================
     import re as _re
     from App.core.orchestrator import extract_urls_from_text
-
-    user_q = orch_ctx.user_query if orch_ctx is not None else next((m.get("content", "") for m in reversed(base_messages) if m.get("role") == "user"), "")
 
     # Extract <conversation_memory> & remembered real URLs so the ReAct Planner is NEVER blind to prior session turns!
     planner_memory_blocks: list[str] = []
@@ -606,6 +637,7 @@ async def _execute_hybrid_react_loop(
         "research_person": "- research_person: Multi-platform public profile search across GitHub (with repo inspection), LinkedIn public index, Indeed/career sites, and portfolios (`query_or_arg` = person name + optional handle/role)",
         "search_images": "- search_images: Search previously uploaded/described images & OCR in this session (`query_or_arg` = visual/OCR keywords)",
         "inspect_page_visual": "- inspect_page_visual: OCR/vision analysis on a PDF page (`query_or_arg` = '1: question')",
+        "generate_design": "- generate_design: Generate self-contained HTML/SVG for a UI, webpage, app screen, chart, or diagram (`query_or_arg` = user's complete design brief)",
     }
     tool_catalog_lines = [_full_tool_catalog[n] for n in internal_tool_names if n in _full_tool_catalog]
 
@@ -618,6 +650,7 @@ async def _execute_hybrid_react_loop(
     has_person_research_intent = bool(
         _re.search(r"\b(linkedin|indeed|profile|profiles|research|find (him|her|this person|about)|who is|background of)\b", user_q, _re.IGNORECASE)
     )
+    has_design_intent = is_design_request and not is_pure_memory_recall
     explicit_external_need = bool(
         not is_pure_memory_recall
         and (
@@ -628,6 +661,7 @@ async def _execute_hybrid_react_loop(
             or IntentRouter.RAG_PATTERNS.search(user_q)
             or IntentRouter.WEB_PATTERNS.search(user_q)
             or (orch_ctx is not None and orch_ctx.document_report is not None)
+            or has_design_intent
         )
     )
 
@@ -642,7 +676,10 @@ async def _execute_hybrid_react_loop(
 
     for step_idx in range(1, steps_limit + 1):
         # On Step 1, only force action='call_tool' when the query itself explicitly needs external tools (never on pure memory recall)
-        if step_idx == 1 and explicit_external_need:
+        if step_idx == 1 and has_design_intent:
+            action_enum = ["call_tool"]
+            tool_enum = ["generate_design"]
+        elif step_idx == 1 and explicit_external_need:
             action_enum = ["call_tool"]
             tool_enum = list(internal_tool_names)
         else:
@@ -677,7 +714,8 @@ async def _execute_hybrid_react_loop(
                     "2. FOLLOW-UP SEARCH QUERY REWRITE: When calling `web_search` for a vague follow-up (like 'has anyone made such app?' or 'competitors to my app'), ALWAYS rewrite `query_or_arg` into a specific standalone descriptive search query using the actual product purpose/tech from [Session Conversation Memory] (e.g. 'offline-first QR verification warehouse audit platform alternatives') — NEVER search vague phrases like 'make such app' or a bare ambiguous name!\n"
                     "3. NEVER INVENT FAKE URLs: If the user asks to scrape/inspect their GitHub/site/repo without repeating the URL, use the EXACT real URL from [Session Conversation Memory]! NEVER output placeholder URLs like example.com or github.com/USERNAME/REPO.\n"
                     "4. DEEP GITHUB / PERSON RESEARCH: Use `scrape_website` on a real GitHub profile or repo URL to drill into repos, READMEs, file trees, and code. Use `research_person` when asked to research a person across GitHub, LinkedIn, Indeed, and portfolios.\n"
-                    "5. MULTI-HOP & LOOP GUARD: If a question requires finding a fact in a document first and then calling another tool, call `search_document` on Step 1 first. Never repeat a tool call that already succeeded in [Completed Tool Observations So Far]. Once answered, set action='final_answer', tool_name='none', query_or_arg='done'."
+                    "5. DESIGN REQUESTS: For UI, web, app-screen, chart, or diagram design requests, call `generate_design` immediately and pass the user's request as `query_or_arg`.\n"
+                    "6. MULTI-HOP & LOOP GUARD: If a question requires finding a fact in a document first and then calling another tool, call `search_document` on Step 1 first. Never repeat a tool call that already succeeded in [Completed Tool Observations So Far]. Once answered, set action='final_answer', tool_name='none', query_or_arg='done'."
                 ),
             },
             {
@@ -952,7 +990,13 @@ async def completion(
     # ============================================
     # 1. ORCHESTRATION (RAG + WEB SEARCH + DIRECT URL SCRAPE + VISION + UNIVERSAL DOC PARSER)
     # ============================================
-    is_agentic = bool(getattr(request, "agentic_mode", False))
+    is_agentic = bool(
+        getattr(request, "agentic_mode", False)
+        or (
+            request.tool_choice != "none"
+            and _has_design_intent(latest_user_text)
+        )
+    )
     max_agent_steps = int(getattr(request, "max_agent_steps", 3) or 3)
     orch_ctx = None
     should_orchestrate = settings.ORCH_ENABLED and (

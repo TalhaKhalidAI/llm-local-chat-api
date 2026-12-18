@@ -12,6 +12,7 @@ Run including live DuckDuckGo internet test:
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -26,6 +27,11 @@ from App.core.orchestrator import (
     VisionReport,
     _is_safe_public_url,
     extract_text_and_images,
+)
+from App.api.v1.LlmChatEp import (
+    _execute_hybrid_react_loop,
+    _has_design_intent,
+    _map_compact_react_arg,
 )
 from App.core.settings import settings
 from main import app
@@ -61,6 +67,162 @@ def orchestrator(isolated_memory, mock_llm) -> ChatOrchestrator:
     orch.web_tool.memory = isolated_memory
     orch.vision_tool.memory = isolated_memory
     return orch
+
+
+def test_design_intent_selects_compact_design_arguments():
+    request = "Design a mobile dashboard for tracking fitness goals"
+
+    assert _has_design_intent(request)
+    assert _map_compact_react_arg("generate_design", request) == {
+        "kind": "mobile_screen",
+        "breakpoint": "mobile",
+        "brief": request,
+    }
+
+
+@pytest.mark.asyncio
+async def test_design_tool_is_exposed_and_generates_markup(orchestrator: ChatOrchestrator):
+    orchestrator.llm.format_messages_native = AsyncMock(return_value="formatted design prompt")
+    orchestrator.llm.chat_llm = AsyncMock(
+        return_value=SimpleNamespace(content="```html\n<main>Designed UI</main>\n```")
+    )
+
+    tools = orchestrator.get_agentic_tools(has_local_docs=False, allow_web=False)
+    with (
+        patch.object(
+            orchestrator,
+            "_installed_frontend_stack",
+            return_value=(
+                {
+                    "daisyui": {"daisyui", "daisy"},
+                    "tailwindcss": {"tailwindcss", "tailwind"},
+                },
+                ["daisyui", "tailwindcss"],
+            ),
+        ),
+        patch.object(orchestrator.web_tool, "search_and_ingest", new=AsyncMock()) as web_search,
+    ):
+        observation, citations = await orchestrator.execute_internal_tool_with_citations(
+            tool_name="generate_design",
+            arguments={
+                "kind": "webpage",
+                "brief": (
+                    "Create a DaisyUI Tailwind e-commerce website with product information, "
+                    "social media links, and copyright details"
+                ),
+            },
+        )
+
+    assert "generate_design" in orchestrator.INTERNAL_TOOL_NAMES
+    assert any(tool["function"]["name"] == "generate_design" for tool in tools)
+    assert "<main>Designed UI</main>" in observation
+    assert len(citations) == 1
+    assert citations[0].snippet == "<main>Designed UI</main>"
+    design_prompt = orchestrator.llm.format_messages_native.await_args.args[0][0]["content"]
+    assert "DaisyUI, use its actual CSS component classes" in design_prompt
+    assert "Requested packages available locally: daisyui, tailwindcss" in design_prompt
+    assert "multi-page website prototype" in design_prompt
+    assert "visible, full-width artboard" in design_prompt
+    assert "never label products" in design_prompt
+    web_search.assert_not_awaited()
+    orchestrator.llm.chat_llm.assert_awaited_once_with(
+        "formatted design prompt",
+        max_tokens=7000,
+        temperature=0.0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_design_researches_missing_requested_library(orchestrator: ChatOrchestrator):
+    orchestrator.llm.format_messages_native = AsyncMock(return_value="formatted design prompt")
+    orchestrator.llm.chat_llm = AsyncMock(
+        return_value=SimpleNamespace(content="<main>Bootstrap page</main>")
+    )
+    with (
+        patch.object(orchestrator, "_installed_frontend_stack", return_value=({}, [])),
+        patch.object(
+            orchestrator.web_tool,
+            "search_and_ingest",
+            new=AsyncMock(return_value=[
+                {
+                    "document": "Bootstrap can be included with its browser stylesheet.",
+                    "metadata": {
+                        "title": "Bootstrap documentation",
+                        "url": "https://getbootstrap.com/docs/5.3/getting-started/introduction/",
+                    },
+                },
+            ]),
+        ) as web_search,
+    ):
+        observation, citations = await orchestrator.execute_internal_tool_with_citations(
+            tool_name="generate_design",
+            arguments={
+                "kind": "webpage",
+                "brief": "Create a product page with Bootstrap CSS",
+            },
+        )
+
+    web_search.assert_awaited_once_with(
+        "official documentation browser CDN integration and usage for bootstrap",
+        bypass_cache=True,
+    )
+    design_prompt = orchestrator.llm.format_messages_native.await_args.args[0]
+    assert "Requested libraries unavailable in the preview runtime" in design_prompt[0]["content"]
+    assert "Bootstrap documentation" in design_prompt[1]["content"]
+    assert "Do not copy its page title, prose, layout, or topic" in design_prompt[1]["content"]
+    assert "<main>Bootstrap page</main>" in observation
+    assert len(citations) == 2
+    assert citations[1].source_type == "web"
+    assert citations[1].url_or_path == "https://getbootstrap.com/docs/5.3/getting-started/introduction/"
+
+
+@pytest.mark.asyncio
+async def test_agentic_design_request_forces_generate_design_tool(orchestrator: ChatOrchestrator):
+    service = MagicMock()
+    service.format_messages_native = AsyncMock(return_value="formatted prompt")
+    service.chat_with_metadata = AsyncMock(
+        side_effect=[
+            SimpleNamespace(
+                content='{"action":"call_tool","tool_name":"generate_design","query_or_arg":"Design a dashboard"}',
+                response_metadata={"usage": {}},
+            ),
+            SimpleNamespace(
+                content="Here is the generated dashboard.",
+                response_metadata={"usage": {}},
+            ),
+        ]
+    )
+    orchestrator.execute_internal_tool_with_citations = AsyncMock(
+        return_value=("<renderable_html><main>dashboard</main></renderable_html>", [])
+    )
+
+    result = await _execute_hybrid_react_loop(
+        service=service,
+        orch=orchestrator,
+        orch_ctx=SimpleNamespace(
+            user_query="Design a dashboard",
+            citations=[],
+            document_report=None,
+        ),
+        base_messages=[{"role": "user", "content": "Design a dashboard"}],
+        active_tools=orchestrator.get_agentic_tools(has_local_docs=False, allow_web=False),
+        tool_choice=None,
+        gen_kwargs={},
+        user_id="test-user",
+        session_id="test-session",
+        max_steps=1,
+        is_agentic=True,
+    )
+
+    orchestrator.execute_internal_tool_with_citations.assert_awaited_once()
+    assert orchestrator.execute_internal_tool_with_citations.await_args.kwargs[
+        "tool_name"
+    ] == "generate_design"
+    planner_schema = service.chat_with_metadata.await_args_list[0].kwargs["response_format"]
+    assert planner_schema["json_schema"]["schema"]["properties"]["tool_name"]["enum"] == [
+        "generate_design"
+    ]
+    assert result["content"] == "Here is the generated dashboard."
 
 
 # =============================================================================

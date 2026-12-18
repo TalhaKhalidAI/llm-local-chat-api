@@ -11,6 +11,12 @@ export interface ChatMessageItem {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  designArtifact?: {
+    kind: string;
+    breakpoint: string;
+    markup: string;
+    libraries?: string[];
+  };
   sources?: SourceItem[];
   stepsLabel?: string;
   versionIndex?: number;
