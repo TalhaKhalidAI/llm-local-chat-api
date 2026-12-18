@@ -5,45 +5,50 @@ services:
       dockerfile: Dockerfile
     container_name: llm-local-chat-api
     restart: unless-stopped
-    
+
     networks:
       - a-class-bridge
-    
+
     dns:
       - 192.168.100.33
       - 8.8.8.8
       - 8.8.4.4
-    
+
     devices:
       - /dev/dri:/dev/dri
-      - /dev/kfd:/dev/kfd
-    
-    # ADD THIS:
-    group_add:
-      - video
-    
+
+    # group_add:
+    #   - video
+    #   - render
+
     env_file:
       - .env
-    
+
     environment:
-      - LLM_MODEL_PATH=/models
-      - HSA_OVERRIDE_GFX_VERSION=10.3.0
-      - VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json
       - PYTHONUNBUFFERED=1
-      # Optional: helps RADV performance on AMD GPUs
+      - LOG_FILEPATH=/logs
+      - LLM_MODEL_PATH=/mnt/llm_models
+      - VISION_MODEL_PATH=/mnt/llm_models/Vision_Models
+      - ORCH_CHROMA_DIR=/app/chroma_db
+      - LLM_N_GPU_LAYERS=42
+      - LLM_N_CTX=8096
+      - LLM_VERBOSE=true
+      - AMD_VULKAN_ICD=RADV
+      - GGML_VULKAN_DEVICE=0
       - GGML_VK_ALLOW_GRAPHICS_QUEUE=1
-    
+
     ports:
-      - "8000:8000"
-    
+      - 8001:8000
+
     volumes:
       - ./App:/app/App
       - ./main.py:/app/main.py
       - ./app.db:/app/app.db
-      - /mnt/llm_models/:/models:ro
+      - ./chroma_db:/app/chroma_db
+      - /mnt/llm_models:/mnt/llm_models:ro
       - ./logs:/logs
       - ./.env:/app/.env:ro
-    
+
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 30s
