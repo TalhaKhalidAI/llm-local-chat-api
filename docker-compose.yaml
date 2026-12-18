@@ -52,6 +52,7 @@ services:
       - ./app.db:/app/app.db
       - ./chroma_db:/app/chroma_db
       - /mnt/llm_models:/mnt/llm_models:ro
+      - /mnt/server_data/llm:/mnt/server_data/llm:ro
       - ./logs:/logs
       - ./.env:/app/.env:ro
 
