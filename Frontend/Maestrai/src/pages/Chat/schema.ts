@@ -69,6 +69,15 @@ export const chatCompletionSchema = z.object({
   }).passthrough()).nullable().optional(),
 });
 
+export const chatStreamChunkSchema = z.object({
+  conversation_id: z.string().optional(),
+  project_id: z.string().nullable().optional(),
+  user_message_id: z.string().optional(),
+  choices: z.array(z.object({
+    delta: z.object({ content: z.string().optional() }).optional(),
+  }).passthrough()).optional(),
+}).passthrough();
+
 export const chatModelSchema = z.object({
   ready: z.boolean(),
   active_model: z.string().nullable(),

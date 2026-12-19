@@ -4,6 +4,8 @@ import { MaestraiLogo } from '../../components/MaestraiBrand';
 import { AdvancedSettingsDrawer } from './AdvancedSettingsDrawer';
 import { DesignArtifactCard } from './DesignArtifactCard';
 import type { DesignArtifact } from './DesignArtifactCard';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import {
   useChatDataQuery,
   useChatMessagesQuery,
@@ -12,6 +14,54 @@ import {
 } from './query';
 import type { ChatMessageItem, ComposerMode } from './types';
 import { useChatSettingsStore } from '../../store/chatSettingsStore';
+
+function ChatMarkdown({ children }: { children: string }) {
+  return (
+    <div className="chat-markdown text-sm text-base-content leading-relaxed">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          h1: ({ children: heading }) => <h1 className="my-3 text-2xl font-bold">{heading}</h1>,
+          h2: ({ children: heading }) => <h2 className="my-3 text-xl font-semibold">{heading}</h2>,
+          h3: ({ children: heading }) => <h3 className="my-2 text-lg font-semibold">{heading}</h3>,
+          p: ({ children: paragraph }) => <p className="my-2 whitespace-pre-wrap">{paragraph}</p>,
+          ul: ({ children: items }) => <ul className="my-2 list-disc space-y-1 pl-6">{items}</ul>,
+          ol: ({ children: items }) => <ol className="my-2 list-decimal space-y-1 pl-6">{items}</ol>,
+          blockquote: ({ children: quote }) => (
+            <blockquote className="my-3 border-l-4 border-primary/40 pl-4 italic text-base-content/80">
+              {quote}
+            </blockquote>
+          ),
+          a: ({ children: link, ...props }) => (
+            <a className="text-primary underline break-all" {...props}>{link}</a>
+          ),
+          pre: ({ children: code }) => (
+            <pre className="my-3 max-w-full overflow-x-auto rounded-xl bg-base-200 p-4 text-sm">
+              {code}
+            </pre>
+          ),
+          code: ({ className, children: code, ...props }) => (
+            <code
+              className={className
+                ? `${className} font-mono`
+                : 'rounded bg-base-200 px-1.5 py-0.5 font-mono text-[0.9em]'}
+              {...props}
+            >
+              {code}
+            </code>
+          ),
+          table: ({ children: cells }) => (
+            <div className="my-3 max-w-full overflow-x-auto">
+              <table className="table table-sm w-full">{cells}</table>
+            </div>
+          ),
+        }}
+      >
+        {children}
+      </ReactMarkdown>
+    </div>
+  );
+}
 
 function Chat() {
   const navigate = useNavigate();
@@ -22,6 +72,9 @@ function Chat() {
   const [convSearch, setConvSearch] = useState('');
   const [selectedModelOverride, setSelectedModelOverride] = useState('');
   const [input, setInput] = useState('');
+  const [optimisticPrompt, setOptimisticPrompt] = useState<string | null>(null);
+  const [streamingContent, setStreamingContent] = useState('');
+  const [optimisticUserMessageId, setOptimisticUserMessageId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [mode, setMode] = useState<ComposerMode>('chat');
@@ -95,6 +148,14 @@ function Chat() {
   });
 
   useEffect(() => {
+    if (optimisticUserMessageId && messages.some((message) => message.id === optimisticUserMessageId)) {
+      setOptimisticPrompt(null);
+      setStreamingContent('');
+      setOptimisticUserMessageId(null);
+    }
+  }, [messages, optimisticUserMessageId]);
+
+  useEffect(() => {
     const projectId = searchParams.get('project_id');
     if (
       !projectId
@@ -145,7 +206,11 @@ function Chat() {
       { role: 'user', content: text.trim() },
     ];
     setError('');
+    setOptimisticPrompt(text.trim());
+    setStreamingContent('');
+    setOptimisticUserMessageId(null);
     setUploadProgress(selectedFile ? 0 : null);
+    let responseUserMessageId: string | null = null;
     try {
       const response = await sendChat.mutateAsync({
         model: selectedModel,
@@ -165,7 +230,10 @@ function Chat() {
         maxAgentSteps: agentSteps,
         file: selectedFile ?? undefined,
         onUploadProgress: setUploadProgress,
+        onStreamContent: (content) => setStreamingContent((previous) => previous + content),
       });
+      responseUserMessageId = response.user_message_id;
+      setOptimisticUserMessageId(responseUserMessageId);
       setSearchParams({
         conversation_id: response.conversation_id,
         ...(selectedProject !== 'all' ? { project_id: selectedProject } : {}),
@@ -179,6 +247,11 @@ function Chat() {
       setError(requestError instanceof Error ? requestError.message : 'Could not send this message.');
     } finally {
       setUploadProgress(null);
+      if (!responseUserMessageId) {
+        setOptimisticPrompt(null);
+        setStreamingContent('');
+        setOptimisticUserMessageId(null);
+      }
     }
   };
 
@@ -311,7 +384,7 @@ function Chat() {
               {messages.map((msg) =>
                 msg.role === 'user' ? (
                   <div key={msg.id} className="flex flex-col items-end gap-1">
-                    <div className="max-w-xs sm:max-w-md rounded-2xl bg-secondary px-4 py-3 text-sm text-base-content">
+                    <div className="max-w-xs sm:max-w-md whitespace-pre-wrap break-words rounded-2xl bg-secondary px-4 py-3 text-sm text-base-content">
                       {msg.content}
                     </div>
                     <div className="flex gap-1">
@@ -336,12 +409,12 @@ function Chat() {
                 ) : (
                   <div key={msg.id} className="max-w-xl">
                     <div className="card bg-base-100 border border-base-300 rounded-2xl p-4 sm:p-5 space-y-3">
-                      <div className="flex flex-wrap items-center gap-2 text-sm text-base-content leading-relaxed">
-                        <span>{msg.content}</span>
+                      <div>
+                        <ChatMarkdown>{msg.content}</ChatMarkdown>
                         {msg.sources?.map((s) => (
                           <span
                             key={s.index}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-secondary px-2 py-0.5 text-xs text-primary font-medium"
+                            className="ml-1 inline-flex items-center gap-1.5 rounded-lg bg-secondary px-2 py-0.5 text-xs text-primary font-medium"
                           >
                             <span className="font-bold">{s.index}</span>
                             <span>{s.type}</span>
@@ -383,6 +456,22 @@ function Chat() {
                     </div>
                   </div>
                 )
+              )}
+              {optimisticPrompt !== null && (
+                <>
+                  <div className="flex flex-col items-end">
+                    <div className="max-w-xs whitespace-pre-wrap break-words rounded-2xl bg-secondary px-4 py-3 text-sm text-base-content">
+                      {optimisticPrompt}
+                    </div>
+                  </div>
+                  <div className="max-w-xl">
+                    <div className="card bg-base-100 border border-base-300 rounded-2xl p-4 sm:p-5">
+                      {streamingContent
+                        ? <ChatMarkdown>{streamingContent}</ChatMarkdown>
+                        : <p role="status" className="text-sm text-base-content/60">Generating response…</p>}
+                    </div>
+                  </div>
+                </>
               )}
             </div>
 
@@ -502,7 +591,7 @@ function Chat() {
               </div>
 
               {/* Input Row */}
-              <div className="flex items-center gap-2">
+              <div className="flex items-end gap-2">
                 <label className="btn btn-sm sm:btn-md bg-base-100 border-base-300 rounded-xl font-medium cursor-pointer">
                   Attach
                   <input
@@ -541,12 +630,19 @@ function Chat() {
                     )}
                   </div>
                 )}
-                <input
-                  type="text"
+                <textarea
+                  rows={1}
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      event.currentTarget.form?.requestSubmit();
+                    }
+                  }}
                   placeholder="Message"
-                  className="input input-bordered bg-base-200 border-base-300 rounded-xl flex-1 text-sm"
+                  aria-label="Message"
+                  className="textarea textarea-bordered bg-base-200 border-base-300 rounded-xl min-h-12 max-h-48 flex-1 resize-y text-sm leading-5"
                 />
                 <button type="submit" disabled={sendChat.isPending || !selectedModel} className="btn btn-primary btn-sm sm:btn-md rounded-xl px-5 font-semibold">
                   {sendChat.isPending ? (selectedFile ? 'Uploading…' : 'Sending…') : editingMessageId ? 'Resend' : 'Send'}

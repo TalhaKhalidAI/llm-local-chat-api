@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { http } from '../../api/http/https';
+import { axiosInstance, http } from '../../api/http/https';
 import { axiosConfig } from '../../api/http/config';
 import { projectListSchema } from '../Projects/schema';
 import { DEFAULT_CHAT_SETTINGS } from '../../store/chatSettingsStore';
@@ -9,10 +9,87 @@ import {
   chatConversationListSchema,
   chatMessageListSchema,
   chatModelSchema,
+  chatStreamChunkSchema,
 } from './schema';
 import type { AdvancedSettingsState } from './types';
 
 export const DEFAULT_ADVANCED_SETTINGS = DEFAULT_CHAT_SETTINGS;
+
+async function readChatStream(
+  request: Record<string, unknown>,
+  onContent: (content: string) => void,
+) {
+  let buffer = '';
+  let content = '';
+  let conversationId: string | undefined;
+  let projectId: string | null | undefined;
+  let userMessageId: string | undefined;
+  let receivedDone = false;
+  let readOffset = 0;
+
+  const processEvent = (event: string) => {
+    const data = event
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trimStart())
+      .join('\n');
+    if (!data) return;
+    if (data === '[DONE]') {
+      receivedDone = true;
+      return;
+    }
+
+    const chunk = chatStreamChunkSchema.parse(JSON.parse(data));
+    conversationId ??= chunk.conversation_id;
+    projectId ??= chunk.project_id;
+    userMessageId ??= chunk.user_message_id;
+    for (const choice of chunk.choices ?? []) {
+      const delta = choice.delta?.content;
+      if (delta) {
+        content += delta;
+        onContent(delta);
+      }
+    }
+  };
+
+  const consume = (text: string) => {
+    buffer += text;
+    const events = buffer.split(/\r?\n\r?\n/);
+    buffer = events.pop() ?? '';
+    events.forEach(processEvent);
+  };
+
+  const response = await axiosInstance.post<string>(
+    '/app/v1/chat/completions',
+    request,
+    {
+      skipToast: true,
+      timeout: axiosConfig.chatTimeout,
+      responseType: 'text',
+      adapter: 'xhr',
+      onDownloadProgress: (progress) => {
+        const target = progress.event?.target;
+        if (typeof XMLHttpRequest === 'undefined' || !(target instanceof XMLHttpRequest)) return;
+        const responseText = target.responseText;
+        consume(responseText.slice(readOffset));
+        readOffset = responseText.length;
+      },
+    },
+  );
+  consume(response.data.slice(readOffset));
+  if (buffer.trim()) processEvent(buffer);
+  if (!receivedDone || !conversationId || !userMessageId) {
+    throw new Error('The response stream ended before the chat response was complete.');
+  }
+
+  return {
+    conversation_id: conversationId,
+    project_id: projectId ?? null,
+    user_message_id: userMessageId,
+    assistant_message_id: null,
+    choices: [{ message: { content }, finish_reason: 'stop' }],
+  };
+}
 
 export function useChatDataQuery() {
   return useQuery({
@@ -61,6 +138,7 @@ export function useSendChatMutation() {
       parentMessageId,
       parentMessageIdExplicit,
       onUploadProgress,
+      onStreamContent,
     }: {
       model: string;
       messages: { role: string; content: string }[];
@@ -75,6 +153,7 @@ export function useSendChatMutation() {
       parentMessageId?: string | null;
       parentMessageIdExplicit?: boolean;
       onUploadProgress?: (progress: number | null) => void;
+      onStreamContent?: (content: string) => void;
     }) => {
       const validated = advancedSettingsSchema.parse(settings);
       const prompt = [...messages].reverse().find((message) => message.role === 'user')?.content;
@@ -111,7 +190,7 @@ export function useSendChatMutation() {
               },
             });
           })()
-        : await http.post<unknown>('/app/v1/chat/completions', {
+        : await readChatStream({
             model,
             messages: [
               ...systemPrompts.map((item) => ({ role: 'system', content: item.content })),
@@ -130,12 +209,12 @@ export function useSendChatMutation() {
             top_k: validated.topK,
             repeat_penalty: validated.repeatPenalty,
             stop: validated.stopSequences.split(',').map((part) => part.trim()).filter(Boolean),
-            stream: false,
+            stream: true,
             use_web: useWeb,
             use_rag: useRag,
             agentic_mode: agenticMode,
             max_agent_steps: maxAgentSteps,
-          }, { skipToast: true, timeout: axiosConfig.chatTimeout });
+          }, onStreamContent ?? (() => {}));
       return chatCompletionSchema.parse(response);
     },
     onSuccess: async (result) => {
