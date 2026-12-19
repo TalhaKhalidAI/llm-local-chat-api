@@ -4884,6 +4884,74 @@ class ChatOrchestrator:
             if cleaned.lower().startswith(("html", "svg")):
                 cleaned = cleaned.split("\n", 1)[1] if "\n" in cleaned else cleaned
 
+        # #region agent log
+        try:
+            _meta = getattr(response, "response_metadata", {}) or {}
+            _markup = cleaned.strip()
+            _classes = re.findall(r'class=["\']([^"\']+)["\']', _markup)
+            _class_tokens = [tok for group in _classes for tok in group.split()]
+            _usage = _meta.get("usage") or {}
+            _payload = {
+                "sessionId": "1c3799",
+                "runId": "pre-fix",
+                "hypothesisId": "A-E",
+                "location": "orchestrator.py:run_generate_design",
+                "message": "design generation result",
+                "timestamp": int(time.time() * 1000),
+                "data": {
+                    "kind": kind,
+                    "breakpoint": breakpoint,
+                    "system_prompt_chars": len(system_prompt),
+                    "user_prompt_chars": len(user_prompt),
+                    "formatted_prompt_chars": len(prompt) if isinstance(prompt, str) else None,
+                    "max_tokens": 7000 if kind == "webpage" else 4000,
+                    "temperature": 0.0,
+                    "finish_reason": _meta.get("finish_reason"),
+                    "generated_tokens": _meta.get("generated_tokens"),
+                    "prompt_tokens": _usage.get("prompt_tokens"),
+                    "raw_chars": len(raw),
+                    "markup_chars": len(_markup),
+                    "starts_with_fence": raw.strip().startswith("```"),
+                    "has_doctype": _markup.lower().startswith("<!doctype"),
+                    "has_html_close": bool(re.search(r"</html>\s*$", _markup, re.I)),
+                    "has_svg_close": bool(re.search(r"</svg>\s*$", _markup, re.I)),
+                    "style_tag_count": len(re.findall(r"<style\b", _markup, re.I)),
+                    "inline_style_count": len(re.findall(r"\sstyle=", _markup, re.I)),
+                    "class_attr_count": len(_classes),
+                    "unique_class_count": len(set(_class_tokens)),
+                    "page_count": len(re.findall(r"data-design-page=", _markup, re.I)),
+                    "placeholder_hits": len(re.findall(
+                        r"lorem|feature\s*\d|placeholder|your (?:text|title)|coming soon|image\s*\d",
+                        _markup,
+                        re.I,
+                    )),
+                    "external_url_count": len(re.findall(r"https?://", _markup)),
+                    "head": _markup[:280],
+                    "tail": _markup[-280:],
+                },
+            }
+            _line = json.dumps(_payload, ensure_ascii=False) + "\n"
+            _log_paths = [
+                "/home/talha/Documents/DEV/Python/llm-local-chat-api/.cursor/debug-1c3799.log",
+                "/logs/debug-1c3799.log",
+                str(Path(__file__).resolve().parents[2] / "logs" / "debug-1c3799.log"),
+            ]
+            _wrote = False
+            _errors = []
+            for _log_path in _log_paths:
+                try:
+                    Path(_log_path).parent.mkdir(parents=True, exist_ok=True)
+                    with open(_log_path, "a", encoding="utf-8") as _dbg:
+                        _dbg.write(_line)
+                    _wrote = True
+                except Exception as _log_exc:
+                    _errors.append(f"{_log_path}: {_log_exc}")
+            if not _wrote:
+                logger.warning("design debug log failed: %s", " | ".join(_errors))
+        except Exception as _dbg_exc:
+            logger.warning("design debug instrumentation failed: %s", _dbg_exc)
+        # #endregion
+
         return {
             "tool": "generate_design",
             "kind": kind,

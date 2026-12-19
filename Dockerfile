@@ -8,7 +8,10 @@ RUN apt-get update && apt-get install -y --fix-missing \
     spirv-headers spirv-tools \
     glslc \
     libsqlite3-dev dnsutils iputils-ping \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \ 
+    nano \
+    net-tools \
+    htop  
 
 # Verify glslc exists
 RUN glslc --version
