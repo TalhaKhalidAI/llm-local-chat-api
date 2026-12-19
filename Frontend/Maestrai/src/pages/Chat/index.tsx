@@ -72,6 +72,7 @@ function Chat() {
   const [convSearch, setConvSearch] = useState('');
   const [selectedModelOverride, setSelectedModelOverride] = useState('');
   const [input, setInput] = useState('');
+  const activeRequestController = useRef<AbortController | null>(null);
   const [optimisticPrompt, setOptimisticPrompt] = useState<string | null>(null);
   const [streamingContent, setStreamingContent] = useState('');
   const [optimisticUserMessageId, setOptimisticUserMessageId] = useState<string | null>(null);
@@ -102,6 +103,8 @@ function Chat() {
     project: dataQuery.data?.projects.find((project) => project.id === conversation.project_id)?.name ?? 'Standalone',
     archived: conversation.is_archived,
   }));
+
+  useEffect(() => () => activeRequestController.current?.abort(), []);
   const messages: ChatMessageItem[] = (messagesQuery.data ?? []).map((message) => {
     const designCitation = message.citations.find(
       (citation) => {
@@ -196,7 +199,9 @@ function Chat() {
     branchFromUserMessage?: ChatMessageItem,
     clearComposer = false,
   ) => {
-    if (!text.trim() || !selectedModel) return;
+    if (!text.trim() || !selectedModel || sendChat.isPending || activeRequestController.current) return;
+    const requestController = new AbortController();
+    activeRequestController.current = requestController;
     const branchUserIndex = branchFromUserMessage
       ? messages.findIndex((message) => message.id === branchFromUserMessage.id)
       : -1;
@@ -228,9 +233,11 @@ function Chat() {
         useRag: useDocs,
         agenticMode: useAgent,
         maxAgentSteps: agentSteps,
+        mode,
         file: selectedFile ?? undefined,
         onUploadProgress: setUploadProgress,
         onStreamContent: (content) => setStreamingContent((previous) => previous + content),
+        signal: requestController.signal,
       });
       responseUserMessageId = response.user_message_id;
       setOptimisticUserMessageId(responseUserMessageId);
@@ -244,8 +251,13 @@ function Chat() {
         setEditingMessageId(null);
       }
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : 'Could not send this message.');
+      if (!requestController.signal.aborted) {
+        setError(requestError instanceof Error ? requestError.message : 'Could not send this message.');
+      }
     } finally {
+      if (activeRequestController.current === requestController) {
+        activeRequestController.current = null;
+      }
       setUploadProgress(null);
       if (!responseUserMessageId) {
         setOptimisticPrompt(null);
@@ -596,7 +608,7 @@ function Chat() {
                   Attach
                   <input
                     type="file"
-                    accept="image/*,.pdf,.doc,.docx,.csv,.txt,.json,.md"
+                    accept={mode === 'code' ? '*/*' : 'image/*,.pdf,.doc,.docx,.csv,.txt,.json,.md'}
                     className="hidden"
                     onChange={(event) => setSelectedFile(event.target.files?.[0] ?? null)}
                   />
@@ -644,9 +656,19 @@ function Chat() {
                   aria-label="Message"
                   className="textarea textarea-bordered bg-base-200 border-base-300 rounded-xl min-h-12 max-h-48 flex-1 resize-y text-sm leading-5"
                 />
-                <button type="submit" disabled={sendChat.isPending || !selectedModel} className="btn btn-primary btn-sm sm:btn-md rounded-xl px-5 font-semibold">
-                  {sendChat.isPending ? (selectedFile ? 'Uploading…' : 'Sending…') : editingMessageId ? 'Resend' : 'Send'}
-                </button>
+                {sendChat.isPending ? (
+                  <button
+                    type="button"
+                    onClick={() => activeRequestController.current?.abort()}
+                    className="btn btn-error btn-sm sm:btn-md rounded-xl px-5 font-semibold"
+                  >
+                    Stop
+                  </button>
+                ) : (
+                  <button type="submit" disabled={!selectedModel} className="btn btn-primary btn-sm sm:btn-md rounded-xl px-5 font-semibold">
+                    {editingMessageId ? 'Resend' : 'Send'}
+                  </button>
+                )}
               </div>
             </form>
           </div>

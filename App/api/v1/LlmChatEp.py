@@ -866,6 +866,120 @@ async def _execute_hybrid_react_loop(
     }
 
 
+def _stream_completion_response(
+    *,
+    req: Request,
+    service: LlmService,
+    orch: ChatOrchestrator,
+    persistence: ChatPersistenceService,
+    turn_ctx: Any,
+    prompt: str,
+    model_name: str,
+    gen_kwargs: dict[str, Any],
+    orch_ctx: Any,
+    agent_trace: list[dict[str, Any]] | None,
+    usage_prefix: dict[str, Any] | None = None,
+) -> StreamingResponse:
+    response_id = f"chatcmpl-{uuid4().hex[:8]}"
+    request_id = getattr(req.state, "request_id", None) or response_id
+    stream_task_id = f"strm-{uuid4().hex[:10]}"
+    created = int(time.time())
+
+    async def stream_response():
+        def chunk(delta, finish_reason=None, usage=None):
+            payload = {
+                "id": response_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_name,
+                "user_id": turn_ctx.tenant_user_id,
+                "session_id": turn_ctx.conversation_id,
+                "project_id": turn_ctx.project_id,
+                "conversation_id": turn_ctx.conversation_id,
+                "user_message_id": turn_ctx.user_message_id,
+                "choices": [{
+                    "index": 0,
+                    "delta": delta,
+                    "finish_reason": finish_reason,
+                }],
+            }
+            if usage is not None:
+                payload["usage"] = usage
+            return "data: " + json.dumps(payload) + "\n\n"
+
+        collected: list[str] = []
+        completed_normally = False
+        stream_usage: dict[str, Any] | None = None
+        def combined_usage(usage):
+            if usage is None and usage_prefix is None:
+                return None
+            keys = ("prompt_tokens", "completion_tokens", "total_tokens")
+            return {
+                key: (usage or {}).get(key, 0) + (usage_prefix or {}).get(key, 0)
+                for key in keys
+            }
+
+        try:
+            yield chunk({"role": "assistant"})
+            async with orch.vram_gate:
+                async for token in service.stream_llm(prompt, chat_id=stream_task_id, **gen_kwargs):
+                    if await req.is_disconnected():
+                        logger.info("Client disconnected mid-stream; cancelling %s", stream_task_id)
+                        await service.cancel_request(stream_task_id)
+                        return
+                    collected.append(token)
+                    yield chunk({"content": token})
+            completed_normally = True
+            stream_usage = combined_usage(service.pop_last_usage(stream_task_id))
+            yield chunk({}, finish_reason="stop", usage=stream_usage)
+            yield "data: [DONE]\n\n"
+        finally:
+            if not completed_normally:
+                await service.cancel_request(stream_task_id)
+                stream_usage = combined_usage(service.pop_last_usage(stream_task_id))
+            if orch_ctx is not None and orch_ctx.citations:
+                orch_ctx.citations = deduplicate_citations(orch_ctx.citations)
+            final_answer = "".join(collected)
+            if final_answer:
+                final_answer = strip_leaked_tool_calls(final_answer)
+                final_answer = strip_ungrounded_citations(
+                    final_answer, orch_ctx.citations if orch_ctx else None
+                )
+            await persistence.finalize_turn(
+                turn_ctx=turn_ctx,
+                content=final_answer,
+                model_used=model_name,
+                request_id=request_id,
+                finish_reason="stop" if completed_normally else None,
+                status="completed" if completed_normally else "cancelled",
+                usage=stream_usage,
+                agent_trace=agent_trace,
+                citations=orch_ctx.citations if orch_ctx else None,
+            )
+
+        if orch_ctx is not None:
+            await orch.memory.record_chat_turn(
+                query=orch_ctx.user_query,
+                answer=final_answer,
+                model_used=model_name,
+                route=orch_ctx.route,
+                user_id=turn_ctx.tenant_user_id,
+                session_id=turn_ctx.conversation_id,
+            )
+
+    return StreamingResponse(
+        stream_response(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Project-ID": turn_ctx.project_id,
+            "X-Conversation-ID": turn_ctx.conversation_id,
+            "X-User-Message-ID": turn_ctx.user_message_id,
+        },
+    )
+
+
 def _extract_latest_user_text(messages: list[ChatMessage]) -> str:
     """Extract the latest user message text (handles plain string and multimodal content arrays)."""
     for m in reversed(messages or []):
@@ -1159,8 +1273,8 @@ async def completion(
             collected: list[str] = []
             completed_normally = False
             stream_usage: dict[str, Any] | None = None
-            yield chunk({"role": "assistant"})
             try:
+                yield chunk({"role": "assistant"})
                 async with _orchestrator.vram_gate:
                     async for token in service.stream_llm(prompt, chat_id=stream_task_id, **gen_kwargs):
                         if await req.is_disconnected():
@@ -2056,6 +2170,10 @@ async def chat_with_uploaded_image(
     use_rag: bool | None = Form(default=None),
     temperature: float | None = Form(default=None),
     max_tokens: int | None = Form(default=None),
+    stream: bool = Form(
+        default=False,
+        description="Return the completion as an SSE stream; false preserves the JSON response.",
+    ),
     current_user: dict = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
     service: LlmService = Depends(get_repo),
@@ -2115,6 +2233,7 @@ async def chat_with_uploaded_image(
     gen_kwargs = {k: v for k, v in {"temperature": temperature, "max_tokens": max_tokens}.items() if v is not None}
 
     agent_trace: list[dict[str, Any]] | None = None
+    stream_prompt: str | None = None
     upload_usage: dict[str, Any] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     if agentic_mode:
         has_up_docs = (use_rag is not False) and (
@@ -2147,20 +2266,48 @@ async def chat_with_uploaded_image(
             max_steps=max_agent_steps,
             is_agentic=True,
             client_tools=None,
+            prepare_for_final_stream=stream,
         )
-        content = loop_res["content"]
-        extracted_calls = loop_res["tool_calls"]
-        finish_reason = loop_res["finish_reason"]
         agent_trace = loop_res["agent_trace"]
         upload_usage = loop_res.get("usage") or upload_usage
         orch_ctx.metrics_ms["agent_loop_ms"] = round((time.perf_counter() - t_ag0) * 1000, 2)
+        if stream:
+            stream_prompt = await service.format_messages_native(loop_res["stream_messages"])
+            content = ""
+            extracted_calls = None
+            finish_reason = "stop"
+        else:
+            content = loop_res["content"]
+            extracted_calls = loop_res["tool_calls"]
+            finish_reason = loop_res["finish_reason"]
     else:
         formatted_prompt = await service.format_messages_native(orch_ctx.enriched_messages)
-        async with orch.vram_gate:
-            response = await service.chat(prompt=formatted_prompt, **gen_kwargs)
-        content = response if isinstance(response, str) else str(response)
+        if stream:
+            stream_prompt = formatted_prompt
+            content = ""
+        else:
+            async with orch.vram_gate:
+                response = await service.chat(prompt=formatted_prompt, **gen_kwargs)
+            content = response if isinstance(response, str) else str(response)
         extracted_calls = None
         finish_reason = "stop"
+
+    if stream:
+        if stream_prompt is None:
+            raise RuntimeError("Streaming was requested but no final prompt was prepared.")
+        return _stream_completion_response(
+            req=req,
+            service=service,
+            orch=orch,
+            persistence=persistence,
+            turn_ctx=turn_ctx,
+            prompt=stream_prompt,
+            model_name=active_model,
+            gen_kwargs=gen_kwargs,
+            orch_ctx=orch_ctx,
+            agent_trace=agent_trace,
+            usage_prefix=upload_usage if agentic_mode else None,
+        )
 
     if orch_ctx.citations:
         orch_ctx.citations = deduplicate_citations(orch_ctx.citations)
@@ -2255,6 +2402,10 @@ async def chat_with_uploaded_code(
     use_rag: bool | None = Form(default=True),
     temperature: float | None = Form(default=0.2),
     max_tokens: int | None = Form(default=1024),
+    stream: bool = Form(
+        default=False,
+        description="Return the completion as an SSE stream; false preserves the JSON response.",
+    ),
     current_user: dict = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
     service: LlmService = Depends(get_repo),
@@ -2398,6 +2549,7 @@ async def chat_with_uploaded_code(
     gen_kwargs = {k: v for k, v in {"temperature": temperature, "max_tokens": max_tokens}.items() if v is not None}
     code_agent_trace: list[dict[str, Any]] | None = None
     code_tool_calls: list[dict] | None = None
+    stream_prompt: str | None = None
     if agentic_mode:
         has_code_docs = (use_rag is not False) and (
             code_file is not None
@@ -2426,20 +2578,50 @@ async def chat_with_uploaded_code(
             max_steps=max_agent_steps,
             is_agentic=True,
             client_tools=None,
+            prepare_for_final_stream=stream,
         )
-        content = loop_res["content"]
-        code_tool_calls = loop_res["tool_calls"]
-        meta = {"finish_reason": loop_res["finish_reason"]}
-        exact_usage = loop_res["usage"]
         code_agent_trace = loop_res["agent_trace"]
         orch_ctx.metrics_ms["agent_loop_ms"] = round((time.perf_counter() - t_ag0) * 1000, 2)
+        if stream:
+            stream_prompt = await service.format_messages_native(loop_res["stream_messages"])
+            content = ""
+            meta = {"finish_reason": "stop"}
+            exact_usage = loop_res["usage"]
+        else:
+            content = loop_res["content"]
+            code_tool_calls = loop_res["tool_calls"]
+            meta = {"finish_reason": loop_res["finish_reason"]}
+            exact_usage = loop_res["usage"]
     else:
         formatted_prompt = await service.format_messages_native(orch_ctx.enriched_messages)
-        async with orch.vram_gate:
-            ai_msg = await service.chat_with_metadata(prompt=formatted_prompt, **gen_kwargs)
-        content = ai_msg.content if hasattr(ai_msg, "content") else str(ai_msg)
-        meta = getattr(ai_msg, "response_metadata", {}) or {}
-        exact_usage = meta.get("usage", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+        if stream:
+            stream_prompt = formatted_prompt
+            content = ""
+            meta = {"finish_reason": "stop"}
+            exact_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        else:
+            async with orch.vram_gate:
+                ai_msg = await service.chat_with_metadata(prompt=formatted_prompt, **gen_kwargs)
+            content = ai_msg.content if hasattr(ai_msg, "content") else str(ai_msg)
+            meta = getattr(ai_msg, "response_metadata", {}) or {}
+            exact_usage = meta.get("usage", {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+
+    if stream:
+        if stream_prompt is None:
+            raise RuntimeError("Streaming was requested but no final prompt was prepared.")
+        return _stream_completion_response(
+            req=req,
+            service=service,
+            orch=orch,
+            persistence=persistence,
+            turn_ctx=turn_ctx,
+            prompt=stream_prompt,
+            model_name=active_model,
+            gen_kwargs=gen_kwargs,
+            orch_ctx=orch_ctx,
+            agent_trace=code_agent_trace,
+            usage_prefix=exact_usage if agentic_mode else None,
+        )
 
     if orch_ctx.citations:
         orch_ctx.citations = deduplicate_citations(orch_ctx.citations)

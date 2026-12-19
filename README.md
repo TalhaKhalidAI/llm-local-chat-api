@@ -216,8 +216,8 @@ The frontend uses the dependencies declared in `Frontend/Maestrai/package.json` 
 | GET | `/app/v1/vision/active_model` | Get status, active model/mmproj names, and paths for currently resident vision model |
 | POST | `/app/v1/chat/completions` | OpenAI-compatible chat completion supporting JSON or `multipart/form-data` (`request` JSON + optional `image`/document upload), strict tenant isolation (`user_id`, `session_id`), RAG, live web search, tool calls, message branching, GBNF structured outputs, and SSE streaming |
 | POST | `/app/v1/vision/describe` | Upload an image (processed 100% in RAM) to get a structured `VisionReport` + OCR and index it in ChromaDB |
-| POST | `/app/v1/chat/completions/upload` | Dedicated multipart upload endpoint for chatting with uploaded files/images/documents (PDF, DOCX, XLSX, CSV, ZIP, Code) with chained JSON `system_prompts` and tenant isolation |
-| POST | `/app/v1/chat/completions/code` | Dedicated Polyglot AST Coding endpoint with AST skeleton extraction, symbol indexing, and token-saving compression for large source files |
+| POST | `/app/v1/chat/completions/upload` | Dedicated multipart upload endpoint for chatting with uploaded files/images/documents (PDF, DOCX, XLSX, CSV, ZIP, Code) with chained JSON `system_prompts` and tenant isolation; `stream=true` returns SSE (JSON remains the default) |
+| POST | `/app/v1/chat/completions/code` | Dedicated Polyglot AST Coding endpoint with AST skeleton extraction, symbol indexing, and token-saving compression for large source files; `stream=true` returns SSE (JSON remains the default) |
 | GET | `/app/v1/web_search/test` | Diagnostic endpoint to test live web search & ChromaDB `web_cache` ingestion |
 | GET | `/app/v1/history` | List stored entries from any ChromaDB collection (`chat_history`, `web_cache`, `image_index`, `docs_rag`) with RBAC scoping |
 | GET | `/app/v1/history/search` | Semantic vector search across ChromaDB collections |

@@ -16,8 +16,11 @@ import type { AdvancedSettingsState } from './types';
 export const DEFAULT_ADVANCED_SETTINGS = DEFAULT_CHAT_SETTINGS;
 
 async function readChatStream(
-  request: Record<string, unknown>,
+  url: string,
+  request: Record<string, unknown> | FormData,
   onContent: (content: string) => void,
+  signal: AbortSignal,
+  onUploadProgress?: (progress: number | null) => void,
 ) {
   let buffer = '';
   let content = '';
@@ -59,14 +62,35 @@ async function readChatStream(
     events.forEach(processEvent);
   };
 
-  const response = await axiosInstance.post<string>(
-    '/app/v1/chat/completions',
-    request,
-    {
+  const result = (finishReason: string) => {
+    if (!conversationId || !userMessageId) {
+      throw new Error('The response stream ended before the chat response was complete.');
+    }
+    return {
+      conversation_id: conversationId,
+      project_id: projectId ?? null,
+      user_message_id: userMessageId,
+      assistant_message_id: null,
+      choices: [{ message: { content }, finish_reason: finishReason }],
+    };
+  };
+
+  let responseText: string;
+  try {
+    const response = await axiosInstance.post<string>(url, request, {
       skipToast: true,
       timeout: axiosConfig.chatTimeout,
       responseType: 'text',
       adapter: 'xhr',
+      signal,
+      onUploadProgress: (progress) => {
+        const percentage = progress.total
+          ? Math.round((progress.loaded / progress.total) * 100)
+          : progress.progress !== undefined
+            ? Math.round(progress.progress * 100)
+            : null;
+        onUploadProgress?.(percentage);
+      },
       onDownloadProgress: (progress) => {
         const target = progress.event?.target;
         if (typeof XMLHttpRequest === 'undefined' || !(target instanceof XMLHttpRequest)) return;
@@ -74,21 +98,20 @@ async function readChatStream(
         consume(responseText.slice(readOffset));
         readOffset = responseText.length;
       },
-    },
-  );
-  consume(response.data.slice(readOffset));
+    });
+    responseText = response.data;
+  } catch (error) {
+    if (signal.aborted && conversationId && userMessageId) return result('cancelled');
+    throw error;
+  }
+  consume(responseText.slice(readOffset));
   if (buffer.trim()) processEvent(buffer);
   if (!receivedDone || !conversationId || !userMessageId) {
+    if (signal.aborted && conversationId && userMessageId) return result('cancelled');
     throw new Error('The response stream ended before the chat response was complete.');
   }
 
-  return {
-    conversation_id: conversationId,
-    project_id: projectId ?? null,
-    user_message_id: userMessageId,
-    assistant_message_id: null,
-    choices: [{ message: { content }, finish_reason: 'stop' }],
-  };
+  return result('stop');
 }
 
 export function useChatDataQuery() {
@@ -134,11 +157,13 @@ export function useSendChatMutation() {
       useRag,
       agenticMode,
       maxAgentSteps,
+      mode,
       file,
       parentMessageId,
       parentMessageIdExplicit,
       onUploadProgress,
       onStreamContent,
+      signal,
     }: {
       model: string;
       messages: { role: string; content: string }[];
@@ -149,48 +174,46 @@ export function useSendChatMutation() {
       useRag: boolean;
       agenticMode: boolean;
       maxAgentSteps: number;
+      mode: 'chat' | 'file' | 'code';
       file?: File;
       parentMessageId?: string | null;
       parentMessageIdExplicit?: boolean;
       onUploadProgress?: (progress: number | null) => void;
       onStreamContent?: (content: string) => void;
+      signal: AbortSignal;
     }) => {
       const validated = advancedSettingsSchema.parse(settings);
       const prompt = [...messages].reverse().find((message) => message.role === 'user')?.content;
       if (!prompt) throw new Error('Enter a message before sending.');
       const systemPrompts = validated.systemPrompts.map((content) => ({ content }));
-      const response = file
-        ? await (() => {
-            const body = new FormData();
-            body.append('model', model);
-            body.append('prompt', prompt);
-            body.append('system_prompts', JSON.stringify(systemPrompts));
-            body.append('image', file);
-            if (conversationId) body.append('conversation_id', conversationId);
-            if (parentMessageId) body.append('parent_message_id', parentMessageId);
-            if (parentMessageIdExplicit) body.append('parent_message_id_explicit', 'true');
-            if (projectId) body.append('project_id', projectId);
-            body.append('agentic_mode', String(agenticMode));
-            body.append('max_agent_steps', String(maxAgentSteps));
-            body.append('use_web', String(useWeb));
-            body.append('use_rag', String(useRag));
-            body.append('temperature', String(validated.temperature));
-            body.append('max_tokens', String(validated.maxTokens));
-            return http.post<unknown>('/app/v1/chat/completions/upload', body, {
-              headers: { 'Content-Type': 'multipart/form-data' },
-              skipToast: true,
-              timeout: axiosConfig.chatTimeout,
-              onUploadProgress: (event) => {
-                const progress = event.total
-                  ? Math.round((event.loaded / event.total) * 100)
-                  : event.progress !== undefined
-                    ? Math.round(event.progress * 100)
-                    : null;
-                onUploadProgress?.(progress);
-              },
-            });
-          })()
-        : await readChatStream({
+      const onContent = onStreamContent ?? (() => {});
+      let response: unknown;
+      if (file || mode === 'code') {
+        const body = new FormData();
+        body.append('model', model);
+        body.append('prompt', prompt);
+        body.append('system_prompts', JSON.stringify(systemPrompts));
+        if (file) body.append(mode === 'code' ? 'code_file' : 'image', file);
+        if (conversationId) body.append('conversation_id', conversationId);
+        if (parentMessageId) body.append('parent_message_id', parentMessageId);
+        if (parentMessageIdExplicit) body.append('parent_message_id_explicit', 'true');
+        if (projectId) body.append('project_id', projectId);
+        body.append('agentic_mode', String(agenticMode));
+        body.append('max_agent_steps', String(maxAgentSteps));
+        body.append('use_web', String(useWeb));
+        body.append('use_rag', String(useRag));
+        body.append('temperature', String(validated.temperature));
+        body.append('max_tokens', String(validated.maxTokens));
+        body.append('stream', 'true');
+        response = await readChatStream(
+          mode === 'code' ? '/app/v1/chat/completions/code' : '/app/v1/chat/completions/upload',
+          body,
+          onContent,
+          signal,
+          onUploadProgress,
+        );
+      } else {
+        response = await readChatStream('/app/v1/chat/completions', {
             model,
             messages: [
               ...systemPrompts.map((item) => ({ role: 'system', content: item.content })),
@@ -214,7 +237,8 @@ export function useSendChatMutation() {
             use_rag: useRag,
             agentic_mode: agenticMode,
             max_agent_steps: maxAgentSteps,
-          }, onStreamContent ?? (() => {}));
+          }, onContent, signal);
+      }
       return chatCompletionSchema.parse(response);
     },
     onSuccess: async (result) => {
