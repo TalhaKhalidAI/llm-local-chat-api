@@ -36,7 +36,7 @@ from App.repository.chatRepository import ChatRepository
 from App.repository.userRepository import UserRepository
 from App.models.L import ChatChoice, ChatMessage, ChatRequest, ChatResponse
 from App.core.settings import settings
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from uuid import uuid4
 import asyncio
 import time
@@ -866,6 +866,213 @@ async def _execute_hybrid_react_loop(
     }
 
 
+from dataclasses import dataclass, field
+
+
+@dataclass
+class _ActiveStreamSession:
+    conversation_id: str
+    user_id: str
+    project_id: str
+    user_message_id: str
+    stream_task_id: str
+    chunks: list[str] = field(default_factory=list)
+    subscribers: set[asyncio.Queue] = field(default_factory=set)
+    done: bool = False
+    cancelled: bool = False
+    task: asyncio.Task | None = None
+
+
+_ACTIVE_STREAMS: dict[str, _ActiveStreamSession] = {}
+_STOPPED_CONVERSATIONS: dict[str, float] = {}
+
+
+async def _subscribe_sse(session: _ActiveStreamSession):
+    q: asyncio.Queue[str | None] = asyncio.Queue()
+    for existing in list(session.chunks):
+        q.put_nowait(existing)
+    if session.done:
+        return
+    session.subscribers.add(q)
+    try:
+        while True:
+            item = await q.get()
+            if item is None:
+                break
+            yield item
+    finally:
+        session.subscribers.discard(q)
+
+
+def _stream_deferred_turn(
+    *,
+    req: Request,
+    service: LlmService,
+    orch: ChatOrchestrator,
+    persistence: ChatPersistenceService,
+    turn_ctx: Any,
+    model_name: str,
+    prepare_fn: Any,
+    include_usage: bool = True,
+) -> StreamingResponse:
+    """
+    Register the active stream session immediately after prepare_turn so that
+    client disconnects/refreshes during Web/RAG/Agent pre-work never abort the
+    turn, and reconnecting via GET /chat/stream/{conversation_id} always finds it.
+    """
+    response_id = f"chatcmpl-{uuid4().hex[:8]}"
+    request_id = getattr(req.state, "request_id", None) or response_id
+    stream_task_id = f"strm-{uuid4().hex[:10]}"
+    created = int(time.time())
+
+    prev = _ACTIVE_STREAMS.get(turn_ctx.conversation_id)
+    if prev is not None and not prev.done:
+        prev.cancelled = True
+        if prev.task and not prev.task.done():
+            prev.task.cancel()
+
+    session = _ActiveStreamSession(
+        conversation_id=turn_ctx.conversation_id,
+        user_id=str(turn_ctx.tenant_user_id),
+        project_id=turn_ctx.project_id,
+        user_message_id=turn_ctx.user_message_id,
+        stream_task_id=stream_task_id,
+    )
+    _ACTIVE_STREAMS[turn_ctx.conversation_id] = session
+
+    def chunk(delta, finish_reason=None, usage=None):
+        payload = {
+            "id": response_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_name,
+            "user_id": turn_ctx.tenant_user_id,
+            "session_id": turn_ctx.conversation_id,
+            "project_id": turn_ctx.project_id,
+            "conversation_id": turn_ctx.conversation_id,
+            "user_message_id": turn_ctx.user_message_id,
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+            }],
+        }
+        if usage is not None:
+            payload["usage"] = usage
+        return "data: " + json.dumps(payload) + "\n\n"
+
+    def emit(raw: str):
+        session.chunks.append(raw)
+        for sub in list(session.subscribers):
+            sub.put_nowait(raw)
+
+    async def run_turn():
+        collected: list[str] = []
+        completed_normally = False
+        stream_usage: dict[str, Any] | None = None
+        orch_ctx = None
+        agent_trace = None
+        usage_prefix = None
+
+        stopped_at = _STOPPED_CONVERSATIONS.pop(turn_ctx.conversation_id, None)
+        if stopped_at is not None and (time.monotonic() - stopped_at) < 30.0:
+            session.cancelled = True
+
+        try:
+            emit(chunk({"role": "assistant"}))
+            if not session.cancelled:
+                prep = await prepare_fn(session)
+                prompt = prep["prompt"]
+                gen_kwargs = prep["gen_kwargs"]
+                orch_ctx = prep.get("orch_ctx")
+                agent_trace = prep.get("agent_trace")
+                usage_prefix = prep.get("usage_prefix")
+
+                if not session.cancelled:
+                    async with orch.vram_gate:
+                        async for token in service.stream_llm(prompt, chat_id=stream_task_id, **gen_kwargs):
+                            if session.cancelled:
+                                await service.cancel_request(stream_task_id)
+                                break
+                            collected.append(token)
+                            emit(chunk({"content": token}))
+
+            if not session.cancelled:
+                completed_normally = True
+                raw_usage = service.pop_last_usage(stream_task_id)
+                if raw_usage is not None or usage_prefix is not None:
+                    stream_usage = {
+                        key: (raw_usage or {}).get(key, 0) + (usage_prefix or {}).get(key, 0)
+                        for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                    }
+                if include_usage:
+                    emit(chunk({}, finish_reason="stop", usage=stream_usage))
+                else:
+                    emit(chunk({}, finish_reason="stop"))
+                emit("data: [DONE]\n\n")
+        except asyncio.CancelledError:
+            session.cancelled = True
+            await service.cancel_request(stream_task_id)
+        except Exception as exc:
+            logger.error("Deferred stream %s failed: %s", stream_task_id, exc, exc_info=True)
+        finally:
+            if not completed_normally:
+                await service.cancel_request(stream_task_id)
+                raw_usage = service.pop_last_usage(stream_task_id)
+                if raw_usage is not None or usage_prefix is not None:
+                    stream_usage = {
+                        key: (raw_usage or {}).get(key, 0) + (usage_prefix or {}).get(key, 0)
+                        for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                    }
+            if orch_ctx is not None and orch_ctx.citations:
+                orch_ctx.citations = deduplicate_citations(orch_ctx.citations)
+            final_answer = "".join(collected)
+            if final_answer:
+                final_answer = strip_leaked_tool_calls(final_answer)
+                final_answer = strip_ungrounded_citations(
+                    final_answer, orch_ctx.citations if orch_ctx else None
+                )
+            await persistence.finalize_turn(
+                turn_ctx=turn_ctx,
+                content=final_answer,
+                model_used=model_name,
+                request_id=request_id,
+                finish_reason="stop" if completed_normally else None,
+                status="completed" if completed_normally else "cancelled",
+                usage=stream_usage,
+                agent_trace=agent_trace,
+                citations=orch_ctx.citations if orch_ctx else None,
+            )
+            if orch_ctx is not None:
+                await orch.memory.record_chat_turn(
+                    query=orch_ctx.user_query,
+                    answer=final_answer,
+                    model_used=model_name,
+                    route=orch_ctx.route,
+                    user_id=turn_ctx.tenant_user_id,
+                    session_id=turn_ctx.conversation_id,
+                )
+            session.done = True
+            for sub in list(session.subscribers):
+                sub.put_nowait(None)
+            if _ACTIVE_STREAMS.get(turn_ctx.conversation_id) is session:
+                _ACTIVE_STREAMS.pop(turn_ctx.conversation_id, None)
+
+    session.task = asyncio.create_task(run_turn())
+
+    return StreamingResponse(
+        _subscribe_sse(session),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Project-ID": turn_ctx.project_id,
+            "X-Conversation-ID": turn_ctx.conversation_id,
+            "X-User-Message-ID": turn_ctx.user_message_id,
+        },
+    )
+
+
 def _stream_completion_response(
     *,
     req: Request,
@@ -879,60 +1086,93 @@ def _stream_completion_response(
     orch_ctx: Any,
     agent_trace: list[dict[str, Any]] | None,
     usage_prefix: dict[str, Any] | None = None,
+    include_usage: bool = True,
 ) -> StreamingResponse:
     response_id = f"chatcmpl-{uuid4().hex[:8]}"
     request_id = getattr(req.state, "request_id", None) or response_id
     stream_task_id = f"strm-{uuid4().hex[:10]}"
     created = int(time.time())
 
-    async def stream_response():
-        def chunk(delta, finish_reason=None, usage=None):
-            payload = {
-                "id": response_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model_name,
-                "user_id": turn_ctx.tenant_user_id,
-                "session_id": turn_ctx.conversation_id,
-                "project_id": turn_ctx.project_id,
-                "conversation_id": turn_ctx.conversation_id,
-                "user_message_id": turn_ctx.user_message_id,
-                "choices": [{
-                    "index": 0,
-                    "delta": delta,
-                    "finish_reason": finish_reason,
-                }],
-            }
-            if usage is not None:
-                payload["usage"] = usage
-            return "data: " + json.dumps(payload) + "\n\n"
+    prev = _ACTIVE_STREAMS.get(turn_ctx.conversation_id)
+    if prev is not None and not prev.done:
+        prev.cancelled = True
+        if prev.task and not prev.task.done():
+            prev.task.cancel()
 
+    session = _ActiveStreamSession(
+        conversation_id=turn_ctx.conversation_id,
+        user_id=str(turn_ctx.tenant_user_id),
+        project_id=turn_ctx.project_id,
+        user_message_id=turn_ctx.user_message_id,
+        stream_task_id=stream_task_id,
+    )
+    _ACTIVE_STREAMS[turn_ctx.conversation_id] = session
+
+    def chunk(delta, finish_reason=None, usage=None):
+        payload = {
+            "id": response_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_name,
+            "user_id": turn_ctx.tenant_user_id,
+            "session_id": turn_ctx.conversation_id,
+            "project_id": turn_ctx.project_id,
+            "conversation_id": turn_ctx.conversation_id,
+            "user_message_id": turn_ctx.user_message_id,
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+            }],
+        }
+        if usage is not None:
+            payload["usage"] = usage
+        return "data: " + json.dumps(payload) + "\n\n"
+
+    def emit(raw: str):
+        session.chunks.append(raw)
+        for sub in list(session.subscribers):
+            sub.put_nowait(raw)
+
+    def combined_usage(usage):
+        if usage is None and usage_prefix is None:
+            return None
+        keys = ("prompt_tokens", "completion_tokens", "total_tokens")
+        return {
+            key: (usage or {}).get(key, 0) + (usage_prefix or {}).get(key, 0)
+            for key in keys
+        }
+
+    async def run_stream():
         collected: list[str] = []
         completed_normally = False
         stream_usage: dict[str, Any] | None = None
-        def combined_usage(usage):
-            if usage is None and usage_prefix is None:
-                return None
-            keys = ("prompt_tokens", "completion_tokens", "total_tokens")
-            return {
-                key: (usage or {}).get(key, 0) + (usage_prefix or {}).get(key, 0)
-                for key in keys
-            }
-
+        stopped_at = _STOPPED_CONVERSATIONS.pop(turn_ctx.conversation_id, None)
+        if stopped_at is not None and (time.monotonic() - stopped_at) < 30.0:
+            session.cancelled = True
         try:
-            yield chunk({"role": "assistant"})
-            async with orch.vram_gate:
-                async for token in service.stream_llm(prompt, chat_id=stream_task_id, **gen_kwargs):
-                    if await req.is_disconnected():
-                        logger.info("Client disconnected mid-stream; cancelling %s", stream_task_id)
-                        await service.cancel_request(stream_task_id)
-                        return
-                    collected.append(token)
-                    yield chunk({"content": token})
-            completed_normally = True
-            stream_usage = combined_usage(service.pop_last_usage(stream_task_id))
-            yield chunk({}, finish_reason="stop", usage=stream_usage)
-            yield "data: [DONE]\n\n"
+            emit(chunk({"role": "assistant"}))
+            if not session.cancelled:
+                async with orch.vram_gate:
+                    async for token in service.stream_llm(prompt, chat_id=stream_task_id, **gen_kwargs):
+                        if session.cancelled:
+                            await service.cancel_request(stream_task_id)
+                            break
+                        collected.append(token)
+                        emit(chunk({"content": token}))
+            if not session.cancelled:
+                completed_normally = True
+                stream_usage = combined_usage(service.pop_last_usage(stream_task_id))
+                if include_usage:
+                    emit(chunk({}, finish_reason="stop", usage=stream_usage))
+                else:
+                    emit(chunk({}, finish_reason="stop"))
+                emit("data: [DONE]\n\n")
+        except asyncio.CancelledError:
+            session.cancelled = True
+            await service.cancel_request(stream_task_id)
+        except Exception as exc:
+            logger.error("Managed stream %s failed: %s", stream_task_id, exc, exc_info=True)
         finally:
             if not completed_normally:
                 await service.cancel_request(stream_task_id)
@@ -956,19 +1196,25 @@ def _stream_completion_response(
                 agent_trace=agent_trace,
                 citations=orch_ctx.citations if orch_ctx else None,
             )
+            if orch_ctx is not None:
+                await orch.memory.record_chat_turn(
+                    query=orch_ctx.user_query,
+                    answer=final_answer,
+                    model_used=model_name,
+                    route=orch_ctx.route,
+                    user_id=turn_ctx.tenant_user_id,
+                    session_id=turn_ctx.conversation_id,
+                )
+            session.done = True
+            for sub in list(session.subscribers):
+                sub.put_nowait(None)
+            if _ACTIVE_STREAMS.get(turn_ctx.conversation_id) is session:
+                _ACTIVE_STREAMS.pop(turn_ctx.conversation_id, None)
 
-        if orch_ctx is not None:
-            await orch.memory.record_chat_turn(
-                query=orch_ctx.user_query,
-                answer=final_answer,
-                model_used=model_name,
-                route=orch_ctx.route,
-                user_id=turn_ctx.tenant_user_id,
-                session_id=turn_ctx.conversation_id,
-            )
+    session.task = asyncio.create_task(run_stream())
 
     return StreamingResponse(
-        stream_response(),
+        _subscribe_sse(session),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -976,6 +1222,54 @@ def _stream_completion_response(
             "X-Project-ID": turn_ctx.project_id,
             "X-Conversation-ID": turn_ctx.conversation_id,
             "X-User-Message-ID": turn_ctx.user_message_id,
+        },
+    )
+
+
+@llmRouter.post("/chat/stop/{conversation_id}")
+async def stop_active_stream(
+    conversation_id: str,
+    current_user: dict = Depends(get_current_active_user),
+    service: LlmService = Depends(get_repo),
+):
+    """Explicitly cancel an active background generation stream for a conversation."""
+    session = _ACTIVE_STREAMS.get(conversation_id)
+    if session is None or session.done:
+        _STOPPED_CONVERSATIONS[conversation_id] = time.monotonic()
+        return {"stopped": False, "conversation_id": conversation_id}
+    user_id = str(current_user.get("id") or "")
+    is_admin = bool(current_user.get("is_admin"))
+    if session.user_id != user_id and not is_admin:
+        raise HTTPException(status_code=403, detail="Not authorized to stop this conversation stream")
+    session.cancelled = True
+    await service.cancel_request(session.stream_task_id)
+    for sub in list(session.subscribers):
+        sub.put_nowait(None)
+    return {"stopped": True, "conversation_id": conversation_id}
+
+
+@llmRouter.get("/chat/stream/{conversation_id}")
+async def resume_active_stream(
+    conversation_id: str,
+    current_user: dict = Depends(get_current_active_user),
+):
+    """Reconnect to an in-progress generation stream after a page refresh."""
+    session = _ACTIVE_STREAMS.get(conversation_id)
+    if session is None or session.done:
+        return Response(status_code=204)
+    user_id = str(current_user.get("id") or "")
+    is_admin = bool(current_user.get("is_admin"))
+    if session.user_id != user_id and not is_admin:
+        raise HTTPException(status_code=403, detail="Not authorized to access this conversation stream")
+    return StreamingResponse(
+        _subscribe_sse(session),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Project-ID": session.project_id,
+            "X-Conversation-ID": session.conversation_id,
+            "X-User-Message-ID": session.user_message_id,
         },
     )
 
@@ -1100,6 +1394,144 @@ async def completion(
                         break
     if has_image_input:
         _require_loaded_vision_model(_orchestrator)
+
+    use_stream = request.stream if request.stream is not None else settings.STREAM_RESPONSE
+    if use_stream:
+        async def _prepare_for_stream(session: _ActiveStreamSession) -> dict[str, Any]:
+            is_agentic_inner = bool(
+                getattr(request, "agentic_mode", False)
+                or (
+                    request.tool_choice != "none"
+                    and _has_design_intent(latest_user_text)
+                )
+            )
+            max_steps_inner = int(getattr(request, "max_agent_steps", 3) or 3)
+            orch_ctx_inner = None
+            should_orch = settings.ORCH_ENABLED and (
+                is_agentic_inner
+                or getattr(request, "use_orchestrator", True)
+                or getattr(request, "use_web", None) is True
+                or getattr(request, "use_rag", None) is True
+                or uploaded_bytes is not None
+                or getattr(request, "image_base64", None) is not None
+            )
+            eff_force_web = getattr(request, "use_web", None)
+            if eff_force_web is None and request.tools and request.tool_choice != "none" and not is_agentic_inner:
+                eff_force_web = False
+
+            if should_orch:
+                orch_ctx_inner = await _orchestrator.prepare_context(
+                    request.messages,
+                    file_bytes=uploaded_bytes,
+                    filename=uploaded_filename,
+                    image_base64=getattr(request, "image_base64", None),
+                    force_web=eff_force_web,
+                    force_rag=getattr(request, "use_rag", None),
+                    user_id=tenant_user_id,
+                    session_id=tenant_session_id,
+                    model_name=active_model,
+                    agentic_mode=is_agentic_inner,
+                )
+                raw_msgs = orch_ctx_inner.enriched_messages
+            else:
+                from App.core.orchestrator import get_model_base_prompt
+                base_persona = get_model_base_prompt(active_model)
+                user_sys = [
+                    m.content for m in request.messages
+                    if m.role == "system" and isinstance(m.content, str) and m.content.strip()
+                ]
+                non_sys = [
+                    {
+                        "role": m.role,
+                        "content": m.content if isinstance(m.content, str) else json.dumps(m.content),
+                    }
+                    for m in request.messages
+                    if m.role != "system"
+                ]
+                sys_body = base_persona
+                if user_sys:
+                    sys_body += "\n\n[User Custom Instructions]:\n" + "\n\n".join(f"- {s}" for s in user_sys)
+                raw_msgs = [{"role": "system", "content": sys_body}] + non_sys
+
+            if not raw_msgs:
+                raw_msgs = [{"role": "user", "content": "Hello"}]
+
+            if is_agentic_inner:
+                has_docs = (
+                    (getattr(request, "use_rag", None) is not False)
+                    and (
+                        (orch_ctx_inner is not None and orch_ctx_inner.document_report is not None)
+                        or await _orchestrator.memory.has_tenant_documents(tenant_user_id, tenant_session_id)
+                    )
+                )
+                has_imgs = (
+                    has_image_input
+                    or await _orchestrator.memory.has_tenant_images(tenant_user_id, tenant_session_id)
+                )
+                q_tools = orch_ctx_inner.user_query if orch_ctx_inner is not None else ""
+                tools_inner = _merge_agentic_and_client_tools(
+                    _orchestrator,
+                    request.tools,
+                    allow_web=(getattr(request, "use_web", None) is not False),
+                    allow_rag=has_docs,
+                    has_local_images=has_imgs,
+                    allow_weather=_has_weather_intent(q_tools),
+                )
+            else:
+                tools_inner = request.tools
+
+            base_for_agent = [dict(m) for m in raw_msgs]
+            if not is_agentic_inner:
+                raw_msgs = _inject_tools_into_messages(raw_msgs, tools_inner, request.tool_choice)
+                prompt_inner = await service.format_messages_native(raw_msgs, tools=tools_inner)
+            else:
+                prompt_inner = ""
+
+            gk: dict[str, Any] = {}
+            for key in ("temperature", "max_tokens", "top_p", "top_k", "stop", "repeat_penalty", "response_format"):
+                val = getattr(request, key, None)
+                if val is not None:
+                    gk[key] = val
+
+            trace_inner: list[dict[str, Any]] | None = None
+            if not session.cancelled and is_agentic_inner and tools_inner:
+                loop_pre = await _execute_hybrid_react_loop(
+                    service=service,
+                    orch=_orchestrator,
+                    orch_ctx=orch_ctx_inner,
+                    base_messages=base_for_agent,
+                    active_tools=tools_inner,
+                    tool_choice=request.tool_choice,
+                    gen_kwargs=gk,
+                    user_id=tenant_user_id,
+                    session_id=tenant_session_id,
+                    max_steps=max_steps_inner,
+                    is_agentic=is_agentic_inner,
+                    client_tools=request.tools,
+                    prepare_for_final_stream=True,
+                )
+                trace_inner = loop_pre.get("agent_trace")
+                if loop_pre["stream_messages"] is not None:
+                    prompt_inner = await service.format_messages_native(loop_pre["stream_messages"])
+
+            return {
+                "prompt": prompt_inner,
+                "gen_kwargs": gk,
+                "orch_ctx": orch_ctx_inner,
+                "agent_trace": trace_inner,
+            }
+
+        include_usage = bool(request.stream_options and request.stream_options.get("include_usage"))
+        return _stream_deferred_turn(
+            req=req,
+            service=service,
+            orch=_orchestrator,
+            persistence=persistence,
+            turn_ctx=turn_ctx,
+            model_name=request.model,
+            prepare_fn=_prepare_for_stream,
+            include_usage=include_usage,
+        )
 
     # ============================================
     # 1. ORCHESTRATION (RAG + WEB SEARCH + DIRECT URL SCRAPE + VISION + UNIVERSAL DOC PARSER)
@@ -1242,97 +1674,19 @@ async def completion(
             stream_agent_trace = loop_pre.get("agent_trace")
             if loop_pre["stream_messages"] is not None:
                 prompt = await service.format_messages_native(loop_pre["stream_messages"])
-        response_id = f"chatcmpl-{uuid4().hex[:8]}"
-        req_id = getattr(req.state, "request_id", None) or response_id
-        stream_task_id = f"strm-{uuid4().hex[:10]}"
-        created = int(time.time())
         include_usage = bool(request.stream_options and request.stream_options.get("include_usage"))
-
-        async def stream_response():
-            def chunk(delta, finish_reason=None, usage=None):
-                payload = {
-                    "id": response_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": request.model,
-                    "user_id": tenant_user_id,
-                    "session_id": tenant_session_id,
-                    "project_id": turn_ctx.project_id,
-                    "conversation_id": turn_ctx.conversation_id,
-                    "user_message_id": turn_ctx.user_message_id,
-                    "choices": [{
-                        "index": 0,
-                        "delta": delta,
-                        "finish_reason": finish_reason,
-                    }],
-                }
-                if usage is not None:
-                    payload["usage"] = usage
-                return "data: " + json.dumps(payload) + "\n\n"
-
-            collected: list[str] = []
-            completed_normally = False
-            stream_usage: dict[str, Any] | None = None
-            try:
-                yield chunk({"role": "assistant"})
-                async with _orchestrator.vram_gate:
-                    async for token in service.stream_llm(prompt, chat_id=stream_task_id, **gen_kwargs):
-                        if await req.is_disconnected():
-                            logger.info(f"Client disconnected mid-stream; cancelling {stream_task_id}")
-                            await service.cancel_request(stream_task_id)
-                            return
-                        collected.append(token)
-                        yield chunk({"content": token})
-                completed_normally = True
-                stream_usage = service.pop_last_usage(stream_task_id)
-                yield chunk({}, finish_reason="stop")
-                if include_usage:
-                    yield chunk({}, finish_reason=None, usage=stream_usage)
-                yield "data: [DONE]\n\n"
-            finally:
-                if not completed_normally:
-                    await service.cancel_request(stream_task_id)
-                    stream_usage = service.pop_last_usage(stream_task_id)
-                if orch_ctx is not None and orch_ctx.citations:
-                    orch_ctx.citations = deduplicate_citations(orch_ctx.citations)
-                final_answer = "".join(collected)
-                if final_answer:
-                    final_answer = strip_leaked_tool_calls(final_answer)
-                    final_answer = strip_ungrounded_citations(
-                        final_answer, orch_ctx.citations if orch_ctx else None
-                    )
-                await persistence.finalize_turn(
-                    turn_ctx=turn_ctx,
-                    content=final_answer,
-                    model_used=request.model,
-                    request_id=req_id,
-                    finish_reason="stop" if completed_normally else None,
-                    status="completed" if completed_normally else "cancelled",
-                    usage=stream_usage,
-                    agent_trace=stream_agent_trace,
-                    citations=orch_ctx.citations if orch_ctx else None,
-                )
-
-            if orch_ctx is not None:
-                await _orchestrator.memory.record_chat_turn(
-                    query=orch_ctx.user_query,
-                    answer="".join(collected),
-                    model_used=request.model,
-                    route=orch_ctx.route,
-                    user_id=tenant_user_id,
-                    session_id=tenant_session_id,
-                )
-
-        return StreamingResponse(
-            stream_response(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-                "X-Project-ID": turn_ctx.project_id,
-                "X-Conversation-ID": turn_ctx.conversation_id,
-                "X-User-Message-ID": turn_ctx.user_message_id,
-            },
+        return _stream_completion_response(
+            req=req,
+            service=service,
+            orch=_orchestrator,
+            persistence=persistence,
+            turn_ctx=turn_ctx,
+            prompt=prompt,
+            model_name=request.model,
+            gen_kwargs=gen_kwargs,
+            orch_ctx=orch_ctx,
+            agent_trace=stream_agent_trace,
+            include_usage=include_usage,
         )
 
     agent_trace: list[dict[str, Any]] | None = None

@@ -905,6 +905,12 @@ class AsyncLLM:
             "</s>",
             "<|endoftext|>",
         ],
+        "Phi-4-14B-Q4_K_M.gguf": [
+            "<|im_end|>",
+            "<|end|>",
+            "<|endoftext|>",
+            "<|im_start|>user",
+        ],
         "qwen2.5-coder-7b-instruct-q4_k_m.gguf": [
             "<|im_end|>",
             "<|endoftext|>",
@@ -944,6 +950,8 @@ class AsyncLLM:
                 exact = ["<｜end▁of▁sentence｜>", "<｜User｜>", "User:"]
             elif "qwen" in low or "openhermes" in low:
                 exact = ["<|im_end|>", "<|endoftext|>"]
+            elif "phi" in low:
+                exact = ["<|im_end|>", "<|end|>", "<|endoftext|>"]
             elif "smolvlm" in low:
                 exact = ["<end_of_utterance>", "<|im_end|>", "<|endoftext|>"]
 
@@ -974,20 +982,25 @@ class AsyncLLM:
 
     # ------------------------ Request Cancellation ------------------------
     async def cancel_request(self, request_id: str):
+        found = False
         async with self._future_lock:
             if request_id in self.futures and not self.futures[request_id].done():
                 self.futures[request_id].set_exception(asyncio.CancelledError(f"Request {request_id} cancelled"))
                 logger.info(f"Cancelled request {request_id}")
-        
+                found = True
+
         if request_id in self._stream_cancel_flags:
             self._stream_cancel_flags[request_id].set()
             logger.info(f"Signalled cancel to stream {request_id}")
-            
+            found = True
+
         if request_id in self._active_slot_tasks:
             self._active_slot_tasks[request_id].cancel()
             logger.info(f"Cancelled active slot task for request {request_id}")
-        
-        logger.warning(f"Request {request_id} not found")
+            found = True
+
+        if not found:
+            logger.warning(f"Request {request_id} not found")
     # ------------------------ Model Management ------------------------
     async def _get_model_in_current_dirs(self):
         try:
@@ -1132,20 +1145,48 @@ class AsyncLLM:
                     env = jinja2.Environment(trim_blocks=False, lstrip_blocks=False)
                     env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(ValueError(msg))
                     tpl = env.from_string(template_str)
-                    render_kwargs: Dict[str, Any] = {
-                        "messages": messages,
-                        "add_generation_prompt": True,
-                        "bos_token": bos_tok,
-                        "eos_token": eos_tok,
-                    }
-                    if tools:
-                        render_kwargs["tools"] = tools
-                    rendered = tpl.render(**render_kwargs)
-                    last_user = next((m.get("content", "") for m in reversed(messages) if m.get("role") == "user"), "")
-                    last_user_clean = last_user.strip() if isinstance(last_user, str) else ""
-                    if last_user_clean and last_user_clean[:40] not in rendered:
-                        raise ValueError("Template omitted user content")
-                    return rendered
+
+                    def _render_with(msgs: List[Dict[str, Any]]) -> str:
+                        render_kwargs: Dict[str, Any] = {
+                            "messages": msgs,
+                            "add_generation_prompt": True,
+                            "bos_token": bos_tok,
+                            "eos_token": eos_tok,
+                        }
+                        if tools:
+                            render_kwargs["tools"] = tools
+                        out = tpl.render(**render_kwargs)
+                        last_user = next((m.get("content", "") for m in reversed(msgs) if m.get("role") == "user"), "")
+                        last_user_clean = last_user.strip() if isinstance(last_user, str) else ""
+                        if last_user_clean and last_user_clean[:40] not in out:
+                            raise ValueError("Template omitted user content")
+                        return out
+
+                    try:
+                        return _render_with(messages)
+                    except Exception as first_exc:
+                        has_system = any(m.get("role") == "system" for m in messages)
+                        if not has_system:
+                            raise first_exc
+                        # Templates like Gemma-2 reject role='system'; fold system instructions into the first user turn
+                        sys_text = "\n\n".join(
+                            str(m.get("content", "")).strip()
+                            for m in messages
+                            if m.get("role") == "system" and str(m.get("content", "")).strip()
+                        )
+                        folded: List[Dict[str, Any]] = []
+                        merged_sys = False
+                        for m in messages:
+                            if m.get("role") == "system":
+                                continue
+                            if not merged_sys and m.get("role") == "user" and sys_text:
+                                folded.append({**m, "content": f"{sys_text}\n\n{m.get('content', '')}"})
+                                merged_sys = True
+                            else:
+                                folded.append(dict(m))
+                        if sys_text and not merged_sys:
+                            folded.insert(0, {"role": "user", "content": sys_text})
+                        return _render_with(folded)
                 except Exception as exc:
                     logger.warning(f"Native chat_template render failed ({exc}); using fallback formatting")
 
@@ -1433,7 +1474,7 @@ class AsyncLLM:
                     seq = active_seqs[seq_id]
                     task = seq["task"]
                     tid = task["task_id"]
-                    cancel_flag = self._stream_cancel_flags.get(tid)
+                    cancel_flag = task.get("cancel_flag") or self._stream_cancel_flags.get(tid)
                     if task["future"].cancelled() or (cancel_flag and cancel_flag.is_set()):
                         await asyncio.to_thread(self._release_seq_sync, model, seq_id, seq["sampler"])
                         if task.get("stream") and task.get("stream_queue"):
@@ -1703,6 +1744,8 @@ class AsyncLLM:
 
         stream_queue = asyncio.Queue()
         future = asyncio.Future()
+        async with self._future_lock:
+            self.futures[task_id] = future
 
         task_params = {
             "task_id": task_id,
@@ -1711,6 +1754,7 @@ class AsyncLLM:
             "timestamp": time.time(),
             "stream": True,
             "stream_queue": stream_queue,
+            "cancel_flag": cancel_flag,
         }
         allowed_params = ["temperature", "top_p", "top_k", "max_tokens", "stop", "repeat_penalty", "response_format", "model_id", "user_id"]
         for p in allowed_params:
@@ -1749,6 +1793,8 @@ class AsyncLLM:
                 yield token
         finally:
             self._stream_cancel_flags.pop(task_id, None)
+            async with self._future_lock:
+                self.futures.pop(task_id, None)
             mt.cancel()
             try:
                 await mt

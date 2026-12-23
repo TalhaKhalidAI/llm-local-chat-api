@@ -53,3 +53,4 @@ Frontend/Maestrai/package-lock.json
 .venv**
 .pytest_cache**
 .vscode**
+.aider*
