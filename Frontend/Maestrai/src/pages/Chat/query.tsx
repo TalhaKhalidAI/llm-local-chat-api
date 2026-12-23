@@ -15,12 +15,19 @@ import type { AdvancedSettingsState } from './types';
 
 export const DEFAULT_ADVANCED_SETTINGS = DEFAULT_CHAT_SETTINGS;
 
-async function readChatStream(
-  url: string,
-  request: Record<string, unknown> | FormData,
+interface StreamMeta {
+  conversationId: string;
+  projectId: string | null;
+  userMessageId: string;
+}
+
+async function runSseRequest(
+  execute: (
+    onDownloadProgress: (progress: { event?: unknown }) => void,
+  ) => Promise<{ status: number; data: string }>,
   onContent: (content: string) => void,
   signal: AbortSignal,
-  onUploadProgress?: (progress: number | null) => void,
+  onMeta?: (meta: StreamMeta) => void,
 ) {
   let buffer = '';
   let content = '';
@@ -43,9 +50,17 @@ async function readChatStream(
     }
 
     const chunk = chatStreamChunkSchema.parse(JSON.parse(data));
+    const hadMeta = Boolean(conversationId && userMessageId);
     conversationId ??= chunk.conversation_id;
     projectId ??= chunk.project_id;
     userMessageId ??= chunk.user_message_id;
+    if (!hadMeta && conversationId && userMessageId) {
+      onMeta?.({
+        conversationId,
+        projectId: projectId ?? null,
+        userMessageId,
+      });
+    }
     for (const choice of chunk.choices ?? []) {
       const delta = choice.delta?.content;
       if (delta) {
@@ -75,13 +90,49 @@ async function readChatStream(
     };
   };
 
-  let responseText: string;
+  let response: { status: number; data: string };
   try {
-    const response = await axiosInstance.post<string>(url, request, {
+    response = await execute((progress) => {
+      const target = progress.event && typeof progress.event === 'object' && 'target' in progress.event
+        ? (progress.event as { target?: unknown }).target
+        : undefined;
+      if (typeof XMLHttpRequest === 'undefined' || !(target instanceof XMLHttpRequest)) return;
+      const responseText = target.responseText;
+      consume(responseText.slice(readOffset));
+      readOffset = responseText.length;
+    });
+  } catch (error) {
+    if (signal.aborted && conversationId && userMessageId) return result('cancelled');
+    throw error;
+  }
+
+  if (response.status === 204) return null;
+
+  consume((response.data ?? '').slice(readOffset));
+  if (buffer.trim()) processEvent(buffer);
+  if (!receivedDone || !conversationId || !userMessageId) {
+    if (signal.aborted && conversationId && userMessageId) return result('cancelled');
+    throw new Error('The response stream ended before the chat response was complete.');
+  }
+
+  return result('stop');
+}
+
+async function readChatStream(
+  url: string,
+  request: Record<string, unknown> | FormData,
+  onContent: (content: string) => void,
+  signal: AbortSignal,
+  onUploadProgress?: (progress: number | null) => void,
+  onMeta?: (meta: StreamMeta) => void,
+) {
+  const parsed = await runSseRequest(
+    (onDownloadProgress) => axiosInstance.post<string>(url, request, {
       skipToast: true,
       timeout: axiosConfig.chatTimeout,
       responseType: 'text',
       adapter: 'xhr',
+      ...(request instanceof FormData ? { headers: { 'Content-Type': 'multipart/form-data' } } : {}),
       signal,
       onUploadProgress: (progress) => {
         const percentage = progress.total
@@ -91,27 +142,39 @@ async function readChatStream(
             : null;
         onUploadProgress?.(percentage);
       },
-      onDownloadProgress: (progress) => {
-        const target = progress.event?.target;
-        if (typeof XMLHttpRequest === 'undefined' || !(target instanceof XMLHttpRequest)) return;
-        const responseText = target.responseText;
-        consume(responseText.slice(readOffset));
-        readOffset = responseText.length;
-      },
-    });
-    responseText = response.data;
-  } catch (error) {
-    if (signal.aborted && conversationId && userMessageId) return result('cancelled');
-    throw error;
-  }
-  consume(responseText.slice(readOffset));
-  if (buffer.trim()) processEvent(buffer);
-  if (!receivedDone || !conversationId || !userMessageId) {
-    if (signal.aborted && conversationId && userMessageId) return result('cancelled');
-    throw new Error('The response stream ended before the chat response was complete.');
-  }
+      onDownloadProgress,
+    }),
+    onContent,
+    signal,
+    onMeta,
+  );
+  if (!parsed) throw new Error('The response stream ended before the chat response was complete.');
+  return parsed;
+}
 
-  return result('stop');
+export async function resumeChatStream(
+  conversationId: string,
+  onContent: (content: string) => void,
+  signal: AbortSignal,
+  onMeta?: (meta: StreamMeta) => void,
+) {
+  return runSseRequest(
+    (onDownloadProgress) => axiosInstance.get<string>(`/app/v1/chat/stream/${conversationId}`, {
+      skipToast: true,
+      timeout: axiosConfig.chatTimeout,
+      responseType: 'text',
+      adapter: 'xhr',
+      signal,
+      onDownloadProgress,
+    }),
+    onContent,
+    signal,
+    onMeta,
+  );
+}
+
+export async function stopActiveChatStream(conversationId: string) {
+  await http.post(`/app/v1/chat/stop/${conversationId}`, undefined, { skipToast: true });
 }
 
 export function useChatDataQuery() {
@@ -163,6 +226,7 @@ export function useSendChatMutation() {
       parentMessageIdExplicit,
       onUploadProgress,
       onStreamContent,
+      onStreamMeta,
       signal,
     }: {
       model: string;
@@ -180,6 +244,7 @@ export function useSendChatMutation() {
       parentMessageIdExplicit?: boolean;
       onUploadProgress?: (progress: number | null) => void;
       onStreamContent?: (content: string) => void;
+      onStreamMeta?: (meta: StreamMeta) => void;
       signal: AbortSignal;
     }) => {
       const validated = advancedSettingsSchema.parse(settings);
@@ -211,6 +276,7 @@ export function useSendChatMutation() {
           onContent,
           signal,
           onUploadProgress,
+          onStreamMeta,
         );
       } else {
         response = await readChatStream('/app/v1/chat/completions', {
@@ -237,7 +303,7 @@ export function useSendChatMutation() {
             use_rag: useRag,
             agentic_mode: agenticMode,
             max_agent_steps: maxAgentSteps,
-          }, onContent, signal);
+          }, onContent, signal, undefined, onStreamMeta);
       }
       return chatCompletionSchema.parse(response);
     },
@@ -246,6 +312,11 @@ export function useSendChatMutation() {
         queryClient.invalidateQueries({ queryKey: ['chat-data'] }),
         queryClient.invalidateQueries({ queryKey: ['chat-messages', result.conversation_id] }),
       ]);
+      if (result.choices[0]?.finish_reason === 'cancelled') {
+        setTimeout(() => {
+          void queryClient.invalidateQueries({ queryKey: ['chat-messages', result.conversation_id] });
+        }, 500);
+      }
     },
   });
 }
@@ -258,5 +329,22 @@ export function useUpdateConversationMutation() {
       changes: { is_pinned?: boolean; is_archived?: boolean; title?: string };
     }) => http.put(`/app/v1/conversations/${id}`, changes, { skipToast: true }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['chat-data'] }),
+  });
+}
+
+export function useDeleteConversationMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, hardDelete = false }: { id: string; hardDelete?: boolean }) =>
+      http.delete(`/app/v1/conversations/${id}`, {
+        params: { hard_delete: hardDelete },
+        skipToast: true,
+      }),
+    onSuccess: async (_data, variables) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['chat-data'] }),
+        queryClient.invalidateQueries({ queryKey: ['chat-messages', variables.id] }),
+      ]);
+    },
   });
 }

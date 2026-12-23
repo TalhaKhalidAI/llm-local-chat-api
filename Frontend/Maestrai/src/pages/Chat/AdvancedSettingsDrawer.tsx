@@ -227,7 +227,12 @@ export function AdvancedSettingsDrawer({
           <button
             type="button"
             onClick={() => {
-              onApply(draft);
+              const pendingPrompt = newPrompt.trim();
+              const nextSettings = pendingPrompt
+                ? { ...draft, systemPrompts: [...draft.systemPrompts, pendingPrompt] }
+                : draft;
+              setNewPrompt('');
+              onApply(nextSettings);
               onClose();
             }}
             className="btn btn-primary flex-1 rounded-xl font-semibold"

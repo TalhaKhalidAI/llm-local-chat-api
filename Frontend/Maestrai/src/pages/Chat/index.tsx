@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { MaestraiLogo } from '../../components/MaestraiBrand';
 import { AdvancedSettingsDrawer } from './AdvancedSettingsDrawer';
@@ -7,15 +8,54 @@ import type { DesignArtifact } from './DesignArtifactCard';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
+  resumeChatStream,
+  stopActiveChatStream,
   useChatDataQuery,
   useChatMessagesQuery,
+  useDeleteConversationMutation,
   useSendChatMutation,
   useUpdateConversationMutation,
 } from './query';
 import type { ChatMessageItem, ComposerMode } from './types';
 import { useChatSettingsStore } from '../../store/chatSettingsStore';
 
+function normalizeMarkdownTables(markdown: string): string {
+  const isPipeRow = (line: string) => /^\s*\|.*\|\s*$/.test(line);
+  const isSeparatorLike = (line: string) => /^\s*\|[\s|:-]*-{2,}[\s|:-]*\|\s*$/.test(line);
+
+  return markdown
+    .split(/(```[\s\S]*?```)/g)
+    .map((segment) => {
+      if (segment.startsWith('```')) return segment;
+      const lines = segment.split(/\r?\n/);
+      const out: string[] = [];
+      for (let i = 0; i < lines.length; i += 1) {
+        const current = lines[i];
+        const next = lines[i + 1];
+        if (next !== undefined && isPipeRow(current) && isSeparatorLike(next)) {
+          if (out.length > 0 && out[out.length - 1].trim() !== '') {
+            out.push('');
+          }
+          const headerCols = current.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').length;
+          const rawCells = next.trim().replace(/^\|/, '').replace(/\|$/, '').split('|');
+          const fixedCells = Array.from({ length: headerCols }, (_, idx) => {
+            const cell = (rawCells[idx] ?? '').trim();
+            return /^:?-{1,}:?$/.test(cell) ? cell.replace(/-+/g, '---') : '---';
+          });
+          out.push(current);
+          out.push(`| ${fixedCells.join(' | ')} |`);
+          i += 1;
+          continue;
+        }
+        out.push(current);
+      }
+      return out.join('\n');
+    })
+    .join('\n');
+}
+
 function ChatMarkdown({ children }: { children: string }) {
+  const normalized = normalizeMarkdownTables(children);
   return (
     <div className="chat-markdown text-sm text-base-content leading-relaxed">
       <ReactMarkdown
@@ -57,43 +97,108 @@ function ChatMarkdown({ children }: { children: string }) {
           ),
         }}
       >
-        {children}
+        {normalized}
       </ReactMarkdown>
     </div>
   );
 }
 
+interface ConversationStreamSession {
+  isGenerating: boolean;
+  optimisticPrompt: string | null;
+  streamingContent: string;
+  optimisticUserMessageId: string | null;
+  uploadProgress: number | null;
+}
+
+const EMPTY_STREAM_SESSION: ConversationStreamSession = {
+  isGenerating: false,
+  optimisticPrompt: null,
+  streamingContent: '',
+  optimisticUserMessageId: null,
+  uploadProgress: null,
+};
+
 function Chat() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const activeConvId = searchParams.get('conversation_id');
   const selectedProject = searchParams.get('project_id') ?? 'all';
   const hasInitializedConversation = useRef(false);
   const [convSearch, setConvSearch] = useState('');
-  const [selectedModelOverride, setSelectedModelOverride] = useState('');
+  const [editingConvId, setEditingConvId] = useState<string | null>(null);
+  const [editingConvTitle, setEditingConvTitle] = useState('');
+  const [openMenuConvId, setOpenMenuConvId] = useState<string | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sessionsByConv, setSessionsByConv] = useState<Record<string, ConversationStreamSession>>({});
+  const controllersByConvRef = useRef<Record<string, AbortController>>({});
+  const resumeControllerRef = useRef<AbortController | null>(null);
+  const stoppedConvIdRef = useRef<string | null>(null);
+  const activeConvIdRef = useRef<string | null>(activeConvId);
+  activeConvIdRef.current = activeConvId;
+
+  const activeSessionKey = activeConvId ?? '__new__';
+  const activeSession = sessionsByConv[activeSessionKey] ?? EMPTY_STREAM_SESSION;
+  const isGenerating = activeSession.isGenerating;
+  const optimisticPrompt = activeSession.optimisticPrompt;
+  const streamingContent = activeSession.streamingContent;
+  const optimisticUserMessageId = activeSession.optimisticUserMessageId;
+  const uploadProgress = activeSession.uploadProgress;
+
+  const updateSession = (
+    key: string,
+    updater: (prev: ConversationStreamSession) => ConversationStreamSession,
+  ) => {
+    setSessionsByConv((prev) => ({
+      ...prev,
+      [key]: updater(prev[key] ?? EMPTY_STREAM_SESSION),
+    }));
+  };
+
+  const moveSession = (fromKey: string, toKey: string) => {
+    if (fromKey === toKey) return;
+    const ctrl = controllersByConvRef.current[fromKey];
+    if (ctrl) {
+      controllersByConvRef.current[toKey] = ctrl;
+      delete controllersByConvRef.current[fromKey];
+    }
+    setSessionsByConv((prev) => {
+      const existing = prev[fromKey];
+      if (!existing) return prev;
+      const next = { ...prev };
+      next[toKey] = existing;
+      delete next[fromKey];
+      return next;
+    });
+  };
+
   const [input, setInput] = useState('');
-  const activeRequestController = useRef<AbortController | null>(null);
-  const [optimisticPrompt, setOptimisticPrompt] = useState<string | null>(null);
-  const [streamingContent, setStreamingContent] = useState('');
-  const [optimisticUserMessageId, setOptimisticUserMessageId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
-  const [mode, setMode] = useState<ComposerMode>('chat');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
-  const [useWeb, setUseWeb] = useState(false);
-  const [useDocs, setUseDocs] = useState(false);
-  const [useAgent, setUseAgent] = useState(true);
-  const [agentSteps, setAgentSteps] = useState(3);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const advSettings = useChatSettingsStore((state) => state.advancedSettings);
   const setAdvSettings = useChatSettingsStore((state) => state.setAdvancedSettings);
+  const mode = useChatSettingsStore((state) => state.mode);
+  const setMode = useChatSettingsStore((state) => state.setMode);
+  const useWeb = useChatSettingsStore((state) => state.useWeb);
+  const setUseWeb = useChatSettingsStore((state) => state.setUseWeb);
+  const useDocs = useChatSettingsStore((state) => state.useDocs);
+  const setUseDocs = useChatSettingsStore((state) => state.setUseDocs);
+  const useAgent = useChatSettingsStore((state) => state.useAgent);
+  const setUseAgent = useChatSettingsStore((state) => state.setUseAgent);
+  const agentSteps = useChatSettingsStore((state) => state.agentSteps);
+  const setAgentSteps = useChatSettingsStore((state) => state.setAgentSteps);
+  const selectedModelOverride = useChatSettingsStore((state) => state.selectedModelOverride);
+  const setSelectedModelOverride = useChatSettingsStore((state) => state.setSelectedModelOverride);
   const dataQuery = useChatDataQuery();
   const selectedModel = selectedModelOverride || dataQuery.data?.model.active_model || '';
   const messagesQuery = useChatMessagesQuery(activeConvId ?? undefined);
   const sendChat = useSendChatMutation();
   const updateConversation = useUpdateConversationMutation();
+  const deleteConversation = useDeleteConversationMutation();
   const activeConvData = dataQuery.data?.conversations.find((conversation) => conversation.id === activeConvId);
   const conversations = (dataQuery.data?.conversations ?? []).map((conversation) => ({
     id: conversation.id,
@@ -104,7 +209,66 @@ function Chat() {
     archived: conversation.is_archived,
   }));
 
-  useEffect(() => () => activeRequestController.current?.abort(), []);
+  useEffect(() => () => {
+    Object.values(controllersByConvRef.current).forEach((ctrl) => ctrl.abort());
+    resumeControllerRef.current?.abort();
+  }, []);
+
+  useEffect(() => {
+    if (!activeConvId) return;
+    if (controllersByConvRef.current[activeConvId] || sessionsByConv[activeConvId]?.isGenerating) return;
+    if (stoppedConvIdRef.current === activeConvId) return;
+    const controller = new AbortController();
+    resumeControllerRef.current = controller;
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const resumed = await resumeChatStream(
+          activeConvId,
+          (delta) => {
+            if (cancelled) return;
+            updateSession(activeConvId, (prev) => ({
+              ...prev,
+              isGenerating: true,
+              streamingContent: prev.streamingContent + delta,
+            }));
+          },
+          controller.signal,
+          (meta) => {
+            if (cancelled) return;
+            updateSession(activeConvId, (prev) => ({
+              ...prev,
+              isGenerating: true,
+              optimisticUserMessageId: meta.userMessageId,
+            }));
+          },
+        );
+        if (cancelled) return;
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['chat-data'] }),
+          queryClient.invalidateQueries({ queryKey: ['chat-messages', resumed?.conversation_id ?? activeConvId] }),
+        ]);
+      } catch {
+        // Ignore abort on unmount / conversation switch
+      } finally {
+        if (resumeControllerRef.current === controller) {
+          resumeControllerRef.current = null;
+        }
+        if (!cancelled) {
+          updateSession(activeConvId, (prev) => ({ ...prev, isGenerating: false }));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (resumeControllerRef.current === controller) {
+        resumeControllerRef.current = null;
+      }
+    };
+  }, [activeConvId, queryClient]);
   const messages: ChatMessageItem[] = (messagesQuery.data ?? []).map((message) => {
     const designCitation = message.citations.find(
       (citation) => {
@@ -151,12 +315,19 @@ function Chat() {
   });
 
   useEffect(() => {
-    if (optimisticUserMessageId && messages.some((message) => message.id === optimisticUserMessageId)) {
-      setOptimisticPrompt(null);
-      setStreamingContent('');
-      setOptimisticUserMessageId(null);
+    if (!optimisticUserMessageId) return;
+    const userIndex = messages.findIndex((message) => message.id === optimisticUserMessageId);
+    if (userIndex < 0) return;
+    const hasAssistantReply = messages.slice(userIndex + 1).some((message) => message.role === 'assistant');
+    if (hasAssistantReply || !streamingContent) {
+      updateSession(activeSessionKey, (prev) => ({
+        ...prev,
+        optimisticPrompt: null,
+        streamingContent: '',
+        optimisticUserMessageId: null,
+      }));
     }
-  }, [messages, optimisticUserMessageId]);
+  }, [messages, optimisticUserMessageId, streamingContent, activeSessionKey]);
 
   useEffect(() => {
     const projectId = searchParams.get('project_id');
@@ -194,14 +365,46 @@ function Chat() {
   const pinned = filteredConvs.filter((c) => c.pinned);
   const recent = filteredConvs.filter((c) => !c.pinned);
 
+  const handleStop = () => {
+    const targetKey = activeSessionKey;
+    if (activeConvId) {
+      stoppedConvIdRef.current = activeConvId;
+    }
+    controllersByConvRef.current[targetKey]?.abort();
+    delete controllersByConvRef.current[targetKey];
+    resumeControllerRef.current?.abort();
+    resumeControllerRef.current = null;
+    updateSession(targetKey, (prev) => ({ ...prev, isGenerating: false }));
+    sendChat.reset();
+    if (activeConvId) {
+      void stopActiveChatStream(activeConvId).catch(() => {});
+    }
+  };
+
   const submitPrompt = async (
     text: string,
     branchFromUserMessage?: ChatMessageItem,
     clearComposer = false,
   ) => {
-    if (!text.trim() || !selectedModel || sendChat.isPending || activeRequestController.current) return;
+    let sessionKey = activeConvId ?? '__new__';
+    if (!text.trim() || !selectedModel || sessionsByConv[sessionKey]?.isGenerating || controllersByConvRef.current[sessionKey]) return;
     const requestController = new AbortController();
-    activeRequestController.current = requestController;
+    controllersByConvRef.current[sessionKey] = requestController;
+    const startedConvId = activeConvId;
+    if (startedConvId) {
+      stoppedConvIdRef.current = null;
+    }
+    const fileToSend = selectedFile ?? undefined;
+    if (clearComposer) {
+      setInput('');
+      setSelectedFile(null);
+      setEditingMessageId(null);
+    }
+    if (searchParams.get('new_chat') === '1') {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('new_chat');
+      setSearchParams(nextParams, { replace: true });
+    }
     const branchUserIndex = branchFromUserMessage
       ? messages.findIndex((message) => message.id === branchFromUserMessage.id)
       : -1;
@@ -211,16 +414,19 @@ function Chat() {
       { role: 'user', content: text.trim() },
     ];
     setError('');
-    setOptimisticPrompt(text.trim());
-    setStreamingContent('');
-    setOptimisticUserMessageId(null);
-    setUploadProgress(selectedFile ? 0 : null);
+    updateSession(sessionKey, () => ({
+      isGenerating: true,
+      optimisticPrompt: text.trim(),
+      streamingContent: '',
+      optimisticUserMessageId: null,
+      uploadProgress: fileToSend ? 0 : null,
+    }));
     let responseUserMessageId: string | null = null;
     try {
       const response = await sendChat.mutateAsync({
         model: selectedModel,
         messages: requestMessages,
-        conversationId: activeConvId ?? undefined,
+        conversationId: startedConvId ?? undefined,
         projectId: selectedProject === 'all' ? undefined : selectedProject,
         ...(branchFromUserMessage && branchUserIndex >= 0
           ? {
@@ -234,36 +440,64 @@ function Chat() {
         agenticMode: useAgent,
         maxAgentSteps: agentSteps,
         mode,
-        file: selectedFile ?? undefined,
-        onUploadProgress: setUploadProgress,
-        onStreamContent: (content) => setStreamingContent((previous) => previous + content),
+        file: fileToSend,
+        onUploadProgress: (progress) => updateSession(sessionKey, (prev) => ({ ...prev, uploadProgress: progress })),
+        onStreamContent: (content) => updateSession(sessionKey, (prev) => ({
+          ...prev,
+          streamingContent: prev.streamingContent + content,
+        })),
+        onStreamMeta: (meta) => {
+          const prevKey = sessionKey;
+          if (prevKey !== meta.conversationId) {
+            moveSession(prevKey, meta.conversationId);
+            sessionKey = meta.conversationId;
+          }
+          updateSession(sessionKey, (prev) => ({
+            ...prev,
+            optimisticUserMessageId: meta.userMessageId,
+          }));
+          if (activeConvIdRef.current === startedConvId) {
+            setSearchParams({
+              conversation_id: meta.conversationId,
+              ...(selectedProject !== 'all' ? { project_id: selectedProject } : {}),
+            }, { replace: true });
+          }
+          void queryClient.invalidateQueries({ queryKey: ['chat-data'] });
+        },
         signal: requestController.signal,
       });
       responseUserMessageId = response.user_message_id;
-      setOptimisticUserMessageId(responseUserMessageId);
-      setSearchParams({
-        conversation_id: response.conversation_id,
-        ...(selectedProject !== 'all' ? { project_id: selectedProject } : {}),
-      });
-      if (clearComposer) {
-        setInput('');
-        setSelectedFile(null);
-        setEditingMessageId(null);
+      updateSession(sessionKey, (prev) => ({
+        ...prev,
+        optimisticUserMessageId: responseUserMessageId,
+      }));
+      if (activeConvIdRef.current === startedConvId || activeConvIdRef.current === response.conversation_id) {
+        setSearchParams({
+          conversation_id: response.conversation_id,
+          ...(selectedProject !== 'all' ? { project_id: selectedProject } : {}),
+        });
       }
     } catch (requestError) {
-      if (!requestController.signal.aborted) {
+      if (requestController.signal.aborted) {
+        void queryClient.invalidateQueries({ queryKey: ['chat-data'] });
+        if (sessionKey !== '__new__') {
+          void queryClient.invalidateQueries({ queryKey: ['chat-messages', sessionKey] });
+        }
+      } else {
         setError(requestError instanceof Error ? requestError.message : 'Could not send this message.');
       }
     } finally {
-      if (activeRequestController.current === requestController) {
-        activeRequestController.current = null;
+      if (controllersByConvRef.current[sessionKey] === requestController) {
+        delete controllersByConvRef.current[sessionKey];
       }
-      setUploadProgress(null);
-      if (!responseUserMessageId) {
-        setOptimisticPrompt(null);
-        setStreamingContent('');
-        setOptimisticUserMessageId(null);
-      }
+      updateSession(sessionKey, (prev) => ({
+        ...prev,
+        isGenerating: false,
+        uploadProgress: null,
+        ...(!responseUserMessageId
+          ? { optimisticPrompt: null, streamingContent: '', optimisticUserMessageId: null }
+          : {}),
+      }));
     }
   };
 
@@ -308,8 +542,167 @@ function Chat() {
     if (file) setSelectedFile(file);
   };
 
+  const startRenameConversation = (conv: { id: string; title: string }) => {
+    setOpenMenuConvId(null);
+    setEditingConvId(conv.id);
+    setEditingConvTitle(conv.title);
+  };
+
+  const commitRenameConversation = (convId: string) => {
+    const trimmed = editingConvTitle.trim();
+    setEditingConvId(null);
+    if (!trimmed) return;
+    updateConversation.mutate({ id: convId, changes: { title: trimmed } });
+  };
+
+  const handleDeleteConversation = (convId: string) => {
+    setOpenMenuConvId(null);
+    deleteConversation.mutate(
+      { id: convId },
+      {
+        onSuccess: () => {
+          if (activeConvId === convId) {
+            setSearchParams({
+              ...(selectedProject !== 'all' ? { project_id: selectedProject } : {}),
+              new_chat: '1',
+            });
+          }
+        },
+      },
+    );
+  };
+
+  const renderConversationRow = (conv: {
+    id: string;
+    title: string;
+    pinned: boolean;
+    archived: boolean;
+  }) => {
+    if (editingConvId === conv.id) {
+      return (
+        <form
+          key={conv.id}
+          onSubmit={(event) => {
+            event.preventDefault();
+            commitRenameConversation(conv.id);
+          }}
+          className="flex items-center gap-1"
+        >
+          <input
+            type="text"
+            autoFocus
+            value={editingConvTitle}
+            onChange={(event) => setEditingConvTitle(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                setEditingConvId(null);
+              }
+            }}
+            aria-label="Rename conversation"
+            className="input input-xs input-bordered bg-base-100 border-primary rounded-lg flex-1 min-w-0"
+          />
+          <button type="submit" className="btn btn-xs btn-primary rounded-lg" title="Save title">
+            Save
+          </button>
+          <button
+            type="button"
+            onClick={() => setEditingConvId(null)}
+            className="btn btn-xs btn-ghost rounded-lg"
+            title="Cancel rename"
+          >
+            ✕
+          </button>
+        </form>
+      );
+    }
+
+    const menuOpen = openMenuConvId === conv.id;
+    return (
+      <div key={conv.id} className="group relative flex items-center gap-1">
+        <button
+          type="button"
+          onClick={() => {
+            setOpenMenuConvId(null);
+            selectConversation(conv.id);
+          }}
+          className={`btn btn-sm flex-1 min-w-0 justify-start rounded-xl font-medium border truncate ${
+            activeConvId === conv.id
+              ? 'bg-secondary border-primary/20 text-base-content'
+              : 'bg-base-100 border-base-300 text-base-content'
+          }`}
+          title={conv.title}
+        >
+          <span className="truncate">{conv.title}</span>
+        </button>
+        <button
+          type="button"
+          aria-label={`Manage ${conv.title}`}
+          aria-expanded={menuOpen}
+          onClick={(event) => {
+            event.stopPropagation();
+            setOpenMenuConvId((current) => (current === conv.id ? null : conv.id));
+          }}
+          className={`btn btn-xs btn-ghost rounded-lg px-1.5 shrink-0 ${
+            menuOpen ? 'opacity-100 bg-base-200' : 'opacity-60 group-hover:opacity-100 focus:opacity-100'
+          }`}
+          title="Manage conversation"
+        >
+          ⋯
+        </button>
+        {menuOpen && (
+          <div
+            className="absolute right-0 top-9 z-30 w-40 rounded-xl border border-base-300 bg-base-100 p-1 shadow-lg space-y-0.5"
+            role="menu"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => startRenameConversation(conv)}
+              className="btn btn-xs btn-ghost w-full justify-start rounded-lg font-normal"
+            >
+              Rename
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={updateConversation.isPending}
+              onClick={() => {
+                setOpenMenuConvId(null);
+                updateConversation.mutate({ id: conv.id, changes: { is_pinned: !conv.pinned } });
+              }}
+              className="btn btn-xs btn-ghost w-full justify-start rounded-lg font-normal"
+            >
+              {conv.pinned ? 'Unpin' : 'Pin'}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={updateConversation.isPending}
+              onClick={() => {
+                setOpenMenuConvId(null);
+                updateConversation.mutate({ id: conv.id, changes: { is_archived: !conv.archived } });
+              }}
+              className="btn btn-xs btn-ghost w-full justify-start rounded-lg font-normal"
+            >
+              {conv.archived ? 'Unarchive' : 'Archive'}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={deleteConversation.isPending}
+              onClick={() => handleDeleteConversation(conv.id)}
+              className="btn btn-xs btn-ghost w-full justify-start rounded-lg font-normal text-error"
+            >
+              Delete
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
-    <div className="drawer lg:drawer-open h-screen overflow-hidden bg-base-200">
+    <div className={`drawer ${sidebarOpen ? 'lg:drawer-open' : ''} h-screen overflow-hidden bg-base-200`}>
       <input id="chat-sidebar-drawer" type="checkbox" className="drawer-toggle" />
 
       {/* Center + Right Workspace */}
@@ -317,6 +710,17 @@ function Chat() {
         {/* Top Chat Header */}
         <header className="bg-base-100 border-b border-base-300 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen((open) => !open)}
+              aria-label={sidebarOpen ? 'Close sidebar' : 'Open sidebar'}
+              title={sidebarOpen ? 'Close sidebar' : 'Open sidebar'}
+              className="btn btn-square btn-sm bg-base-100 border-base-300 rounded-xl hidden lg:inline-flex"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true" className="h-4 w-4">
+                <path strokeLinecap="round" d="M4 6h16M4 12h16M4 18h16" />
+              </svg>
+            </button>
             <label
               htmlFor="chat-sidebar-drawer"
               aria-label="Open chat menu"
@@ -402,7 +806,7 @@ function Chat() {
                     <div className="flex gap-1">
                       <button
                         type="button"
-                        disabled={sendChat.isPending}
+                        disabled={isGenerating}
                         onClick={() => editMessage(msg)}
                         className="btn btn-xs bg-base-100 border-base-300 hover:bg-base-200 rounded-xl font-medium"
                       >
@@ -410,7 +814,7 @@ function Chat() {
                       </button>
                       <button
                         type="button"
-                        disabled={sendChat.isPending}
+                        disabled={isGenerating}
                         onClick={() => void submitPrompt(msg.content, msg)}
                         className="btn btn-xs bg-base-100 border-base-300 hover:bg-base-200 rounded-xl font-medium"
                       >
@@ -450,7 +854,7 @@ function Chat() {
                       <div className="flex flex-wrap items-center gap-2 pt-1">
                         <button
                           type="button"
-                          disabled={sendChat.isPending}
+                          disabled={isGenerating}
                           onClick={() => handleRegenerate(msg)}
                           className="btn btn-xs sm:btn-sm bg-base-100 border-base-300 hover:bg-base-200 rounded-xl font-medium"
                         >
@@ -469,13 +873,17 @@ function Chat() {
                   </div>
                 )
               )}
-              {optimisticPrompt !== null && (
+              {(optimisticPrompt !== null || isGenerating || Boolean(streamingContent)) && (
                 <>
-                  <div className="flex flex-col items-end">
-                    <div className="max-w-xs whitespace-pre-wrap break-words rounded-2xl bg-secondary px-4 py-3 text-sm text-base-content">
-                      {optimisticPrompt}
+                  {optimisticPrompt !== null
+                    && !(optimisticUserMessageId && messages.some((m) => m.id === optimisticUserMessageId))
+                    && !(messages.length > 0 && messages[messages.length - 1]?.role === 'user' && messages[messages.length - 1]?.content.trim() === optimisticPrompt.trim()) && (
+                    <div className="flex flex-col items-end">
+                      <div className="max-w-xs whitespace-pre-wrap break-words rounded-2xl bg-secondary px-4 py-3 text-sm text-base-content">
+                        {optimisticPrompt}
+                      </div>
                     </div>
-                  </div>
+                  )}
                   <div className="max-w-xl">
                     <div className="card bg-base-100 border border-base-300 rounded-2xl p-4 sm:p-5">
                       {streamingContent
@@ -547,7 +955,7 @@ function Chat() {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setUseWeb((v) => !v)}
+                  onClick={() => setUseWeb(!useWeb)}
                   className={`btn btn-sm rounded-xl font-medium border ${
                     useWeb
                       ? 'bg-secondary border-primary/30 text-primary'
@@ -558,7 +966,7 @@ function Chat() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setUseDocs((v) => !v)}
+                  onClick={() => setUseDocs(!useDocs)}
                   className={`btn btn-sm rounded-xl font-medium border ${
                     useDocs
                       ? 'bg-secondary border-primary/30 text-primary'
@@ -569,7 +977,7 @@ function Chat() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setUseAgent((v) => !v)}
+                  onClick={() => setUseAgent(!useAgent)}
                   className={`btn btn-sm rounded-xl font-medium border ${
                     useAgent
                       ? 'bg-secondary border-primary/30 text-primary'
@@ -583,7 +991,7 @@ function Chat() {
                   <div className="inline-flex items-center gap-2 ml-1">
                     <button
                       type="button"
-                      onClick={() => setAgentSteps((s) => Math.max(1, s - 1))}
+                      onClick={() => setAgentSteps(Math.max(1, agentSteps - 1))}
                       className="btn btn-xs btn-square bg-base-100 border-base-300 rounded-lg"
                     >
                       -
@@ -593,7 +1001,7 @@ function Chat() {
                     </span>
                     <button
                       type="button"
-                      onClick={() => setAgentSteps((s) => Math.min(6, s + 1))}
+                      onClick={() => setAgentSteps(Math.min(6, agentSteps + 1))}
                       className="btn btn-xs btn-square bg-base-100 border-base-300 rounded-lg"
                     >
                       +
@@ -619,14 +1027,14 @@ function Chat() {
                       <span className="truncate">{selectedFile.name}</span>
                       <button
                         type="button"
-                        disabled={sendChat.isPending}
+                        disabled={isGenerating}
                         onClick={() => setSelectedFile(null)}
                         className="btn btn-xs"
                       >
                         Remove
                       </button>
                     </div>
-                    {sendChat.isPending && (
+                    {isGenerating && (
                       <div className="mt-1 space-y-1" role="status" aria-live="polite">
                         <progress
                           className="progress progress-primary w-full"
@@ -656,10 +1064,10 @@ function Chat() {
                   aria-label="Message"
                   className="textarea textarea-bordered bg-base-200 border-base-300 rounded-xl min-h-12 max-h-48 flex-1 resize-y text-sm leading-5"
                 />
-                {sendChat.isPending ? (
+                {isGenerating ? (
                   <button
                     type="button"
-                    onClick={() => activeRequestController.current?.abort()}
+                    onClick={handleStop}
                     className="btn btn-error btn-sm sm:btn-md rounded-xl px-5 font-semibold"
                   >
                     Stop
@@ -715,22 +1123,40 @@ function Chat() {
       </div>
 
       {/* Left Conversations Sidebar */}
-      <div className="drawer-side z-30">
+      <div className="drawer-side z-40">
         <label htmlFor="chat-sidebar-drawer" aria-label="close sidebar" className="drawer-overlay" />
-        <aside className="w-60 h-full bg-base-100 border-r border-base-300 flex flex-col justify-between p-3">
-          <div className="space-y-3 overflow-y-auto">
+        <aside className="w-64 h-full bg-base-100 border-r border-base-300 flex flex-col overflow-hidden">
+          <div className="shrink-0 relative z-20 bg-base-100 p-3 pb-3 border-b border-base-300/60 space-y-2.5">
             <div className="flex items-center justify-between px-1 pt-1">
               <Link to="/chat" className="flex items-center gap-2 font-bold text-base">
                 <MaestraiLogo className="w-4 h-4 text-primary" />
                 <span>Maestrai</span>
               </Link>
-              <button
-                type="button"
-                onClick={() => setSettingsOpen(true)}
-                className="btn btn-ghost btn-xs xl:hidden text-primary"
-              >
-                Settings
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  className="btn btn-ghost btn-xs xl:hidden text-primary"
+                >
+                  Settings
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSidebarOpen(false)}
+                  aria-label="Collapse sidebar"
+                  title="Close sidebar"
+                  className="btn btn-ghost btn-xs hidden lg:inline-flex"
+                >
+                  ✕
+                </button>
+                <label
+                  htmlFor="chat-sidebar-drawer"
+                  aria-label="Close mobile sidebar"
+                  className="btn btn-ghost btn-xs lg:hidden"
+                >
+                  ✕
+                </label>
+              </div>
             </div>
 
             <button
@@ -777,53 +1203,29 @@ function Chat() {
                 <option key={project.id} value={project.id}>{project.name}</option>
               ))}
             </select>
+          </div>
 
+          <div className="flex-1 overflow-y-auto px-3 pt-4 pb-3 space-y-4">
             {pinned.length > 0 && (
-              <div className="space-y-1.5 pt-1">
+              <div className="space-y-1.5">
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-base-content/50 px-1">
                   Pinned
                 </div>
-                {pinned.map((conv) => (
-                  <button
-                    key={conv.id}
-                    type="button"
-                    onClick={() => selectConversation(conv.id)}
-                    className={`btn btn-sm w-full justify-start rounded-xl font-medium border truncate ${
-                      activeConvId === conv.id
-                        ? 'bg-secondary border-primary/20 text-base-content'
-                        : 'bg-base-100 border-base-300 text-base-content'
-                    }`}
-                  >
-                    {conv.title}
-                  </button>
-                ))}
+                {pinned.map(renderConversationRow)}
               </div>
             )}
 
             {recent.length > 0 && (
-              <div className="space-y-1.5 pt-1">
+              <div className="space-y-1.5">
                 <div className="text-[10px] font-semibold uppercase tracking-wider text-base-content/50 px-1">
                   Recent
                 </div>
-                {recent.map((conv) => (
-                  <button
-                    key={conv.id}
-                    type="button"
-                    onClick={() => selectConversation(conv.id)}
-                    className={`btn btn-sm w-full justify-start rounded-xl font-medium border truncate ${
-                      activeConvId === conv.id
-                        ? 'bg-secondary border-primary/20 text-base-content'
-                        : 'bg-base-100 border-base-300 text-base-content'
-                    }`}
-                  >
-                    {conv.title}
-                  </button>
-                ))}
+                {recent.map(renderConversationRow)}
               </div>
             )}
           </div>
 
-          <div className="pt-3 border-t border-base-300/60 space-y-2">
+          <div className="shrink-0 relative z-20 bg-base-100 p-3 pt-2.5 border-t border-base-300/60 space-y-2">
             <div className="grid grid-cols-2 gap-1.5">
               <Link to="/projects" className="btn btn-xs bg-base-100 border-base-300 rounded-lg font-normal">
                 Projects
